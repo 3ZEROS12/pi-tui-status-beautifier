@@ -3,7 +3,12 @@ import { VALID_STYLES } from "./lib/presets";
 import { BeautifierState, applyConfig, createBeautifierState, loadConfig } from "./lib/config";
 import { formatBadge } from "./lib/badge";
 import { createFooterFactory } from "./lib/footer";
-import { getBeautifyCompletions, runBeautify } from "./lib/command";
+import {
+  type BeautifyAutocompleteProviderLike,
+  createBeautifyAutocompleteProvider,
+  getBeautifyCompletions,
+  runBeautify,
+} from "./lib/command";
 
 type StatusSetter = ((key: string, value: string | undefined) => void) & {
   __beautifierHooked?: boolean;
@@ -41,6 +46,7 @@ function installStatusWrapper(ctx: ExtensionContext, state: BeautifierState): vo
 
 export default function (pi: ExtensionAPI): void {
   const state = createBeautifierState();
+  let autocompleteRegistered = false;
 
   pi.on("session_start", async (_event, ctx) => {
     if (!ctx.hasUI || !ctx.ui) return;
@@ -50,6 +56,12 @@ export default function (pi: ExtensionAPI): void {
     state.lastRenderedStatus.clear();
 
     installStatusWrapper(ctx, state);
+    if (!autocompleteRegistered && typeof ctx.ui.addAutocompleteProvider === "function") {
+      autocompleteRegistered = true;
+      ctx.ui.addAutocompleteProvider(
+        (current) => createBeautifyAutocompleteProvider(current as BeautifyAutocompleteProviderLike) as never
+      );
+    }
 
     if (typeof ctx.ui.setFooter === "function") {
       ctx.ui.setFooter(
@@ -61,7 +73,7 @@ export default function (pi: ExtensionAPI): void {
   });
 
   pi.registerCommand("beautify", {
-    description: `Format Pi status badges & footer (/beautify [${VALID_STYLES.join("|")}|footer|help])`,
+    description: `Format Pi status badges & footer (/beautify [${VALID_STYLES.join("|")}|footer|info|help])`,
     getArgumentCompletions: getBeautifyCompletions,
     handler: async (args, ctx) => {
       await runBeautify(pi, args, ctx, state);

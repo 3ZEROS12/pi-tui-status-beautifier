@@ -36,6 +36,7 @@ pi install npm:pi-tui-status-beautifier
 
 ```text
 /beautify                  # 交互式选择主题预设与生效范围
+/beautify info             # 查看当前风格、页脚模式与配置文件路径
 /beautify nord             # 切换预设（保持当前页脚模式不变）
 /beautify footer           # 开关双行统计页脚（status-only <-> full-footer）
 /beautify stream full      # 切换为 stream 并启用双行页脚

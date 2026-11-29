@@ -42,6 +42,7 @@ export function getBeautifyCompletions(prefix: string): AutocompleteItem[] | nul
       ...VALID_STYLES.map((s) => ({ value: s, label: s, description: STYLE_BLURBS[s] })),
       { value: "footer", label: "footer", description: "Toggle full 2-line footer on/off" },
       { value: "status", label: "status", description: "Switch to status-only mode" },
+      { value: "info", label: "info", description: "Show current beautifier style and settings path" },
       { value: "help", label: "help", description: "Show /beautify usage" },
     ];
     return candidates.filter((item) => item.value.startsWith(query));
@@ -72,6 +73,49 @@ export function getBeautifyCompletions(prefix: string): AutocompleteItem[] | nul
   }
 
   return null;
+}
+
+export interface BeautifyAutocompleteProviderLike {
+  triggerCharacters?: string[];
+  getSuggestions(
+    lines: string[],
+    cursorLine: number,
+    cursorCol: number,
+    options: { signal: AbortSignal; force?: boolean }
+  ): Promise<{ items: AutocompleteItem[]; prefix: string } | null> | { items: AutocompleteItem[]; prefix: string } | null;
+  applyCompletion(
+    lines: string[],
+    cursorLine: number,
+    cursorCol: number,
+    item: AutocompleteItem,
+    prefix: string
+  ): { lines: string[]; cursorLine: number; cursorCol: number };
+  shouldTriggerFileCompletion?(lines: string[], cursorLine: number, cursorCol: number): boolean;
+}
+
+export function createBeautifyAutocompleteProvider(
+  current: BeautifyAutocompleteProviderLike
+): BeautifyAutocompleteProviderLike {
+  return {
+    ...(current.triggerCharacters ? { triggerCharacters: current.triggerCharacters } : {}),
+    async getSuggestions(lines, cursorLine, cursorCol, options) {
+      if (cursorLine === 0 && options.force) {
+        const commandText = (lines[cursorLine] ?? "").slice(0, cursorCol).trimStart();
+        if (commandText.startsWith("/beautify ")) {
+          const argPrefix = commandText.slice("/beautify ".length);
+          const items = getBeautifyCompletions(argPrefix);
+          if (items && items.length > 0) return { items, prefix: argPrefix };
+        }
+      }
+      return current.getSuggestions(lines, cursorLine, cursorCol, options);
+    },
+    applyCompletion(lines, cursorLine, cursorCol, item, prefix) {
+      return current.applyCompletion(lines, cursorLine, cursorCol, item, prefix);
+    },
+    ...(current.shouldTriggerFileCompletion
+      ? { shouldTriggerFileCompletion: (lines, cursorLine, cursorCol) => current.shouldTriggerFileCompletion!(lines, cursorLine, cursorCol) }
+      : {}),
+  };
 }
 
 function flushStatusesToHost(ctx: ExtensionContext, state: BeautifierState): void {
@@ -200,12 +244,24 @@ export async function runBeautify(
   const first = (tokens[0] || "").toLowerCase();
   const second = (tokens[1] || "").toLowerCase();
 
-  if (first === "help" || first === "--help" || first === "-h") {
+  if (first === "help" || first === "--help" || first === "-h" || first === "?") {
     ctx.ui.notify(
       [
-        "Usage: /beautify [style|footer|custom|off] [status|full] [--local]",
+        "Usage: /beautify [style|footer|custom|info|off] [status|full] [--local]",
         `Styles: ${VALID_STYLES.join(", ")}`,
-        "Examples: /beautify claude, /beautify nord full, /beautify footer off, /beautify custom edit, /beautify off",
+        "Examples: /beautify, /beautify claude, /beautify nord full, /beautify footer off, /beautify info, /beautify off",
+      ].join("\n"),
+      "info"
+    );
+    return;
+  }
+
+  if (first === "info" || first === "show") {
+    const cfg = loadConfig(ctx.cwd || process.cwd());
+    ctx.ui.notify(
+      [
+        `Status beautifier: style=${state.runtime.style}, scope=${state.runtime.fullFooter ? "full-footer" : "status-only"}`,
+        `Settings target: ${cfg.targetSettingsPath}`,
       ].join("\n"),
       "info"
     );

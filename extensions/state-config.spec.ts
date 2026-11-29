@@ -15,7 +15,12 @@ import {
   writeBeautifierSettings,
 } from "./lib/config";
 import { renderBeautifiedFooter } from "./lib/footer";
-import { getBeautifyCompletions, runBeautify, STYLE_MENU } from "./lib/command";
+import {
+  createBeautifyAutocompleteProvider,
+  getBeautifyCompletions,
+  runBeautify,
+  STYLE_MENU,
+} from "./lib/command";
 import { VALID_STYLES } from "./lib/presets";
 import type { ThemeLike } from "./lib/badge";
 
@@ -216,6 +221,21 @@ describe("/beautify Command Flow, Direct Custom JSON Editor & Completions", () =
     expect(getBeautifyCompletions("no")?.map((i) => i.value)).toEqual(["nord"]);
     expect(getBeautifyCompletions("nord ")?.map((i) => i.label)).toEqual(["status", "full", "--local"]);
     expect(getBeautifyCompletions("custom ")?.map((i) => i.label)).toEqual(["edit"]);
+    expect(getBeautifyCompletions("in")?.map((i) => i.value)).toEqual(["info"]);
+  });
+
+  it("supports Tab force completions via createBeautifyAutocompleteProvider and info command", async () => {
+    const wrapped = createBeautifyAutocompleteProvider({
+      getSuggestions: () => null,
+      applyCompletion: (lines, cursorLine, cursorCol) => ({ lines, cursorLine, cursorCol }),
+    });
+    const forced = await wrapped.getSuggestions(["/beautify "], 0, 10, { signal: new AbortController().signal, force: true });
+    expect(forced?.items.some((i) => i.value === "claude")).toBe(true);
+    expect(forced?.items.some((i) => i.value === "info")).toBe(true);
+
+    const notify = vi.fn();
+    await runBeautify({}, "info", { cwd: project, hasUI: true, ui: { theme: mockTheme, notify, setStatus: vi.fn() } } as never);
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining("Status beautifier:"), "info");
   });
 });
 

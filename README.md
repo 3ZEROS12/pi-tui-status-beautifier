@@ -36,6 +36,7 @@ pi install npm:pi-tui-status-beautifier
 
 ```text
 /beautify                  # interactive preset + scope picker
+/beautify info             # show current style, scope, and settings target
 /beautify nord             # switch preset while keeping current scope
 /beautify footer           # toggle the opt-in 2-line telemetry footer
 /beautify stream full      # set preset and enable the 2-line footer
