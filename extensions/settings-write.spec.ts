@@ -23,7 +23,7 @@ vi.mock("node:fs", () => ({
   },
 }));
 
-const { writeBeautifierSettings } = await import("./tui-status-beautifier");
+const { writeBeautifierSettings } = await import("./lib/config");
 
 let home: string;
 let previousHome: string | undefined;

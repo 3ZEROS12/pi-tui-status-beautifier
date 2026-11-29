@@ -1,26 +1,18 @@
 # Changelog
 
-## [Unreleased]
+## [1.10.0] - 2026-11-29
 
 ### Changed
-- One definition per shared decision: `resolveSeparator`/`styleSeparator` replace the separator expression and the four-glyph dim list that were spelled out in `status.ts` (twice) and `footer.ts`; `resolveActivePreset` replaces two independent custom-preset resolutions, so a style can no longer render differently in the footer and in a badge.
-- The `/beautify` picker and its command description are generated from `VALID_STYLES` plus one blurb table, so a preset cannot be valid yet missing from the menu. `stream` / `glow` / `minimal` now follow the table order.
-- `SIGNED_UNIT_PATTERN` and `DELTA_METRIC_PATTERN` were byte-identical; the two bracket-count patterns merged, and the duplicated success branch in state inference is now the `else` it always was.
+- Rebuilt directly on `@earendil-works/pi-coding-agent` and `@earendil-works/pi-tui` `>= 1.7.0` (`6` flat modules replacing custom SDK shims and stacked abstractions).
+- Simplified 9 overlapping presets down to 4 distinct font-safe presets (`claude`, `stream`, `nord`, `glow`) + `custom` + `off` with automatic migration of retired names.
+- Changed default footer mode to `status-only` (`fullFooter = false`) so Pi's native footer remains intact unless explicitly opted in (`/beautify footer on`).
+- Moved state into per-extension factory instances (`createBeautifierState()`) instead of shared module globals.
 
 ### Fixed
-- Sub-1k savings metrics are recognized: Toolflow emits `~850 saved` and `~0 saved` without a unit, and the savings pattern required one, so a fresh install rendered `⌬ (0)` and a staged badge silently dropped the metric.
-- Writing `settings.json` can no longer delete it: when the target was locked, the writer unlinked it before a second rename that could also fail. The fallback now overwrites in place, so a failed write leaves the previous file untouched.
-- The config test suite no longer escapes its sandbox: `settingsPaths()` prefers `PI_CODING_AGENT_DIR`/`PI_CONFIG_DIR` over `HOME`, and the specs only overrode `HOME`, so global writes could land in the developer's real `~/.pi/agent/settings.json`. Both variables are now cleared per test.
-
-### Added
-- `sliceToVisualWidth` no longer returns a slice wider than its budget: emoji presentation (FE0F) and keycap sequences now charge the same cells `getStringWidth` measures, so footer budgets hold.
-- Line 1 stays inside the terminal at 5 columns; the 6-cell model floor is clamped to the space actually available.
-- `[1/3] Implementing` style stages (and `▲ Paused`) count as high priority, so an in-progress Toolflow stage is no longer folded under `(+N idle)`.
-- Custom style config from disk is sanitized at the render choke point: `separator: 12` used to throw and reset every badge to raw text, and a one-element `brackets` array rendered an unclosed glyph. Inverse pills honor the configured separator.
-- Width decisions no longer use UTF-16 `.length` as a proxy, and ANSI is stripped before the 512-unit cap (a bisected escape used to leak `38;5` style parameters into the metric).
-- `sanitizeCustomConfig` clamps by code point, so a clamped string can no longer end on a lone surrogate.
-- README/AGENTS default claims match the shipped `claude` + `fullFooter: true` defaults, and release tooling stages `extensions/` wholesale instead of a hand-copied entry file that could not load.
-- Unit test suite expanded to 81 tests passing (100% green).
+- Preserved full status text details instead of regex-stripping words; corrected high-priority classification for `paused`/`offline`/`stopped`.
+- Enabled conditional 300ms spinner intervals only while spinning badges exist and cleaned up timers cleanly on `dispose()`.
+- `/beautify custom edit` edits JSON via `ctx.ui.editor()` directly; `/beautify off` clears settings keys cleanly.
+- Verified with 23/23 passing Vitest tests (`tsc --noEmit` + `eslint` + `vitest`).
 
 ## [1.9.1] - 2026-11-14
 

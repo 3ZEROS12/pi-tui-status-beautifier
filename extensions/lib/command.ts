@@ -1,199 +1,283 @@
-/**
- * `/beautify` command flow: style picker -> scope wizard -> apply / revert.
- *
- * Apply ordering matters: read config once, write the runtime state with the
- * user's fresh choice as an override, THEN persist. The old code persisted and
- * re-read, which clobbered the choice it had just made.
- */
-
-import { VALID_STYLES, resolveStyleKey } from "./theme/presets";
+import type { ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { AutocompleteItem } from "@earendil-works/pi-tui";
+import { CustomStyleConfig, VALID_STYLES, resolveStyleKey } from "./presets";
 import {
+  BeautifierState,
+  applyConfig,
+  defaultBeautifierState,
   loadConfig,
   removeBeautifierSettings,
+  resetRuntime,
+  sanitizeCustomConfig,
+  settingsPaths,
   writeBeautifierSettings,
-} from "./config/settings";
-import { applyConfig, lastRenderedStatus, originalStatuses, resetRuntime, runtime } from "./state";
-import { createFooterFactory } from "./render/footer";
+} from "./config";
+import { createFooterFactory } from "./footer";
 
-/**
- * Menu blurbs, keyed by style. The menu is generated from VALID_STYLES so a new preset can
- * never be selectable in `settings.json` but missing from the picker (or drift in order).
- */
 const STYLE_BLURBS: Record<(typeof VALID_STYLES)[number], string> = {
-  claude: "Anthropic warm minimalist dots (e.g. name · ● ready)",
-  openai: "GPT slate emerald geometric tokens (e.g. name ⦋▪ ready⦌)",
-  gemini: "Google celestial sparkle gradients (e.g. name ✧✦ ready)",
-  linear: "Linear / Raycast precision chevrons (e.g. name ❯ ● ready)",
-  tokyo: "Tokyo Night cyberpunk brackets & stars (e.g. name ⦗✦ ready⦘)",
-  nord: "Nordic arctic frost chevrons (e.g. name ‹◆ ready›)",
-  stream: "Clean stream chevron (e.g. name ❯ ● ready)",
-  minimal: "Chevron with a fixed 10-column name gutter",
-  glow: "High-contrast inverse pill (e.g. name [ ● ready ])",
-  custom: "Describe your custom aesthetic to AI",
-  off: "Revert to native Pi status bar & clean settings",
+  claude: "Minimal dots (anchor · ⌖ 3)",
+  stream: "Crisp chevrons (anchor ❯ ⌖ 3)",
+  nord: "Angle brackets (anchor ‹⌖ 3›)",
+  glow: "Inverse pill badges",
+  custom: "Your custom JSON style",
+  off: "Restore native Pi footer & clear settings",
 };
 
 export const STYLE_MENU: string[] = VALID_STYLES.map(
-  (style) => `${style.padEnd(9)} - ${STYLE_BLURBS[style]}`
+  (style) => `${style.padEnd(7)} - ${STYLE_BLURBS[style]}`
 );
 
-function revertToNative(ctx: any): void {
-  resetRuntime();
-  lastRenderedStatus.clear();
+const DEFAULT_CUSTOM_TEMPLATE: CustomStyleConfig = {
+  separator: " · ",
+  glyphs: { success: "●", warning: "○", error: "▲", accent: "◆" },
+};
 
-  for (const [key, val] of originalStatuses.entries()) {
+export function getBeautifyCompletions(prefix: string): AutocompleteItem[] | null {
+  const parts = prefix.trimStart().split(/\s+/);
+  const trailingSpace = /\s$/.test(prefix);
+
+  if (parts.length <= 1 && !trailingSpace) {
+    const query = (parts[0] || "").toLowerCase();
+    const candidates: AutocompleteItem[] = [
+      ...VALID_STYLES.map((s) => ({ value: s, label: s, description: STYLE_BLURBS[s] })),
+      { value: "footer", label: "footer", description: "Toggle full 2-line footer on/off" },
+      { value: "status", label: "status", description: "Switch to status-only mode" },
+      { value: "help", label: "help", description: "Show /beautify usage" },
+    ];
+    return candidates.filter((item) => item.value.startsWith(query));
+  }
+
+  const first = parts[0]?.toLowerCase() || "";
+  const secondQuery = (trailingSpace ? "" : parts[1] || "").toLowerCase();
+
+  if (first === "custom") {
+    return [{ value: "custom edit", label: "edit", description: "Edit custom JSON in editor" }].filter((i) =>
+      i.label.startsWith(secondQuery)
+    );
+  }
+
+  if (first === "footer") {
+    return [
+      { value: "footer on", label: "on", description: "Enable 2-line footer" },
+      { value: "footer off", label: "off", description: "Disable full footer (status-only)" },
+    ].filter((i) => i.label.startsWith(secondQuery));
+  }
+
+  if ((VALID_STYLES as readonly string[]).includes(first) && first !== "off") {
+    return [
+      { value: `${first} status`, label: "status", description: "Status badges only" },
+      { value: `${first} full`, label: "full", description: "Full 2-line footer" },
+      { value: `${first} --local`, label: "--local", description: "Write to ./.pi/settings.json" },
+    ].filter((i) => i.label.startsWith(secondQuery));
+  }
+
+  return null;
+}
+
+function flushStatusesToHost(ctx: ExtensionContext, state: BeautifierState): void {
+  for (const [key, val] of state.rawStatuses.entries()) {
     ctx.ui.setStatus(key, val);
   }
-  if (typeof (ctx.ui as any).setFooter === "function") {
-    (ctx.ui as any).setFooter(undefined);
+}
+
+function revertToNative(ctx: ExtensionContext, state: BeautifierState): void {
+  resetRuntime(state.runtime);
+  state.lastRenderedStatus.clear();
+
+  flushStatusesToHost(ctx, state);
+  if (typeof ctx.ui.setFooter === "function") {
+    ctx.ui.setFooter(undefined);
   }
 
   const { removed, errors } = removeBeautifierSettings(ctx.cwd || process.cwd());
-
   if (errors.length > 0) {
-    ctx.ui.notify(
-      `Reverted to native Pi status bar, but settings cleanup failed: ${errors.join("; ")}`,
-      "warning"
-    );
+    ctx.ui.notify(`Restored native status bar; cleanup failed: ${errors.join("; ")}`, "warning");
   } else if (removed.length === 0) {
-    ctx.ui.notify("Reverted to native Pi status bar. No beautifier settings to clean.", "info");
+    ctx.ui.notify("Restored native Pi status bar.", "info");
   } else {
-    ctx.ui.notify(
-      `Reverted to native Pi status bar. Cleaned beautifier key from ${removed.length} settings file(s).`,
-      "info"
-    );
+    ctx.ui.notify(`Restored native Pi status bar and cleaned ${removed.length} settings file(s).`, "info");
   }
 }
 
-function buildCustomInstruction(userDesire: string): string {
-  return [
-    "Please configure a custom Pi TUI status bar style for `pi-tui-status-beautifier`.",
-    `User's requested aesthetic: "${userDesire}"`,
-    "",
-    "Requirements:",
-    `1. In the user's primary language, present 3 distinct ASCII visual preview mockups tailored to "${userDesire}". Show ONLY realistic extension status items (e.g. \`chrome\`, \`toolflow\`, \`plan\`). Do NOT include git branch or model name in mockups.`,
-    "2. Once selected, save the configuration into `./.pi/settings.json` (or `~/.pi/agent/settings.json`) under `beautifier`:",
-    "   {",
-    '     "beautifier": {',
-    '       "style": "custom",',
-    '       "custom": {',
-    '         "separator": " ... ",',
-    '         "brackets": ["...", "..."],',
-    '         "prefix": "...",',
-    '         "suffix": "...",',
-    '         "glyphs": { "success": "...", "warning": "...", "error": "...", "accent": "..." }',
-    "       }",
-    "     }",
-    "   }",
-    "3. If the user ever asks to revert, cancel, or restore default, cleanly delete `beautifier` from `settings.json` without asking questions.",
-    "4. Do NOT search the filesystem or edit extension source files. Confirm when applied.",
-  ].join("\n");
-}
-
-async function pickStyle(ctx: any, rawInput: string): Promise<string | undefined> {
-  if (rawInput) {
-    const resolved = resolveStyleKey(rawInput);
-    if ((VALID_STYLES as readonly string[]).includes(resolved)) return resolved;
-  }
-
-  // Stage 1: Select Style / Theme
-  const choice = await ctx.ui.select(`Choose status bar style (Current: ${runtime.style}):`, STYLE_MENU);
-  if (!choice) return undefined;
-  return choice.split(" ")[0].trim();
-}
-
-export async function runBeautify(pi: any, args: string | undefined, ctx: any): Promise<void> {
-  if (!ctx.hasUI || !ctx.ui) return;
-
-  const tokens = (args || "").trim().split(/\s+/).filter(Boolean);
-  const firstToken = tokens[0] || "";
-  const secondToken = tokens[1]?.toLowerCase();
-
-  const styleKey = await pickStyle(ctx, firstToken.toLowerCase());
-  if (!styleKey) return;
-
-  // Zero-trace physical cleanup & revert
-  if (styleKey === "off") {
-    revertToNative(ctx);
-    return;
-  }
-
-  // Custom style: hand the aesthetic brief to the agent, which writes settings.
-  if (styleKey === "custom") {
-    let userDesire: string | undefined;
-    if (typeof (ctx.ui as any).input === "function") {
-      userDesire = await (ctx.ui as any).input(
-        "Describe your custom status bar style:",
-        "e.g. Cyberpunk dot matrix / Minimal dots / Soft warm pastel / Powerline diamonds"
-      );
-    }
-    if (!userDesire || !userDesire.trim()) return;
-
-    const instruction = buildCustomInstruction(userDesire.trim());
-
-    if (pi && typeof pi.sendUserMessage === "function") {
-      pi.sendUserMessage(instruction, { deliverAs: "followUp" });
-      ctx.ui.notify("Consulting AI status bar designer...", "info");
-    } else if (typeof (ctx.ui as any).setEditorText === "function") {
-      (ctx.ui as any).setEditorText(instruction);
-      ctx.ui.notify("Press Enter to send custom style request to your agent!", "info");
-    }
-    return;
-  }
-
-  // Stage 2: Scope Selection Wizard (Two-stage flow)
-  let isFullFooter: boolean;
-  if (secondToken === "status" || secondToken === "status-only") {
-    isFullFooter = false;
-  } else if (secondToken === "full" || secondToken === "full-footer") {
-    isFullFooter = true;
-  } else if (firstToken) {
-    // Direct style switch preserves active scope without prompting
-    isFullFooter = runtime.fullFooter;
-  } else {
-    const scopeOptions = [
-      "full-footer - Full-footer beautification (Transforms Git branch, model, tokens & 3-tier badge compaction)",
-      "status-only - Plugin status badges only (Keeps native Pi path, tokens & thinking level)",
-    ];
-
-    const scopeChoice = await ctx.ui.select("Choose beautification scope:", scopeOptions);
-    if (!scopeChoice) return;
-
-    isFullFooter = scopeChoice.startsWith("full-footer");
-  }
-
+function applyAndPersist(
+  ctx: ExtensionContext,
+  styleKey: string,
+  isFullFooter: boolean,
+  customCfg: CustomStyleConfig | undefined,
+  forceLocal: boolean,
+  state: BeautifierState
+): void {
   const cwd = ctx.cwd || process.cwd();
-
-  // Read once, then apply the user's fresh choice as an override, then persist.
   const cfg = loadConfig(cwd);
-  applyConfig(cfg, { style: styleKey, fullFooter: isFullFooter });
-  lastRenderedStatus.clear();
+  const targetPath = forceLocal ? settingsPaths(cwd).localPath : cfg.targetSettingsPath;
+  const resolvedCustom = customCfg ?? cfg.custom;
+
+  applyConfig(cfg, { style: styleKey, fullFooter: isFullFooter, custom: resolvedCustom }, state.runtime);
+  state.lastRenderedStatus.clear();
 
   let writeError: string | undefined;
   try {
-    writeBeautifierSettings(cfg.targetSettingsPath, styleKey, isFullFooter);
+    writeBeautifierSettings(targetPath, styleKey, isFullFooter, customCfg);
   } catch (error) {
     writeError = error instanceof Error ? error.message : String(error);
   }
 
-  if (typeof (ctx.ui as any).setFooter === "function") {
-    (ctx.ui as any).setFooter(isFullFooter ? createFooterFactory(ctx) : undefined);
+  if (typeof ctx.ui.setFooter === "function") {
+    ctx.ui.setFooter(isFullFooter ? createFooterFactory(ctx, state) : undefined);
   }
-
-  for (const [key, val] of originalStatuses.entries()) {
-    ctx.ui.setStatus(key, val);
-  }
+  flushStatusesToHost(ctx, state);
 
   if (writeError) {
+    ctx.ui.notify(`Style applied for this session, but settings.json failed to save: ${writeError}`, "warning");
+    return;
+  }
+  ctx.ui.notify(
+    `Status style: ${styleKey} (${isFullFooter ? "full footer" : "status-only"})`,
+    "info"
+  );
+}
+
+async function handleCustomCommand(
+  ctx: ExtensionContext | ExtensionCommandContext,
+  tokens: string[],
+  forceLocal: boolean,
+  state: BeautifierState
+): Promise<void> {
+  const cwd = ctx.cwd || process.cwd();
+  const cfg = loadConfig(cwd);
+  const existingCustom = state.runtime.custom ?? cfg.custom;
+  const wantsEdit = tokens.includes("edit") || !existingCustom;
+
+  if (!wantsEdit && existingCustom) {
+    applyAndPersist(ctx, "custom", state.runtime.fullFooter, existingCustom, forceLocal, state);
+    return;
+  }
+
+  if (typeof ctx.ui.editor !== "function") {
+    ctx.ui.notify("Multi-line editor unavailable; configure `beautifier.custom` in settings.json.", "warning");
+    return;
+  }
+
+  const seed = existingCustom ?? DEFAULT_CUSTOM_TEMPLATE;
+  const edited = await ctx.ui.editor("Custom Beautifier JSON", JSON.stringify(seed, null, 2));
+  if (edited === undefined) return;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(edited);
+  } catch (error) {
     ctx.ui.notify(
-      `Style applied for this session, but settings.json could not be written: ${writeError}`,
+      `Invalid JSON in custom style (${error instanceof Error ? error.message : String(error)}). Kept previous style.`,
       "warning"
     );
     return;
   }
 
-  ctx.ui.notify(
-    `TUI status style changed to: ${styleKey} (${isFullFooter ? "Full-Footer" : "Status Only"})`,
-    "info"
-  );
+  const unwrapped =
+    parsed && typeof parsed === "object" && !Array.isArray(parsed) && "custom" in parsed
+      ? (parsed as { custom: unknown }).custom
+      : parsed;
+  const sanitized = sanitizeCustomConfig(unwrapped);
+  if (!sanitized) {
+    ctx.ui.notify("Custom config must be a JSON object. Kept previous style.", "warning");
+    return;
+  }
+
+  applyAndPersist(ctx, "custom", state.runtime.fullFooter, sanitized, forceLocal, state);
+}
+
+export async function runBeautify(
+  _pi: unknown,
+  args: string | undefined,
+  ctx: ExtensionContext | ExtensionCommandContext,
+  state: BeautifierState = defaultBeautifierState
+): Promise<void> {
+  if (!ctx?.hasUI || !ctx.ui) return;
+
+  const rawTokens = (args || "").trim().split(/\s+/).filter(Boolean);
+  const forceLocal = rawTokens.includes("--local");
+  const tokens = rawTokens.filter((tok) => tok !== "--local");
+  const first = (tokens[0] || "").toLowerCase();
+  const second = (tokens[1] || "").toLowerCase();
+
+  if (first === "help" || first === "--help" || first === "-h") {
+    ctx.ui.notify(
+      [
+        "Usage: /beautify [style|footer|custom|off] [status|full] [--local]",
+        `Styles: ${VALID_STYLES.join(", ")}`,
+        "Examples: /beautify claude, /beautify nord full, /beautify footer off, /beautify custom edit, /beautify off",
+      ].join("\n"),
+      "info"
+    );
+    return;
+  }
+
+  if (first === "footer") {
+    const targetFull = second === "off" || second === "status" ? false : second === "on" || second === "full" ? true : !state.runtime.fullFooter;
+    const activeStyle = state.runtime.style === "off" ? "claude" : state.runtime.style;
+    applyAndPersist(ctx, activeStyle, targetFull, undefined, forceLocal, state);
+    return;
+  }
+
+  if (first === "status" || first === "status-only") {
+    const activeStyle = state.runtime.style === "off" ? "claude" : state.runtime.style;
+    applyAndPersist(ctx, activeStyle, false, undefined, forceLocal, state);
+    return;
+  }
+
+  if (first === "full" || first === "full-footer") {
+    const activeStyle = state.runtime.style === "off" ? "claude" : state.runtime.style;
+    applyAndPersist(ctx, activeStyle, true, undefined, forceLocal, state);
+    return;
+  }
+
+  let styleKey: string;
+  let explicit = false;
+  if (first) {
+    const resolved = resolveStyleKey(first);
+    if ((VALID_STYLES as readonly string[]).includes(resolved)) {
+      styleKey = resolved;
+      explicit = true;
+    }
+  }
+
+  if (!explicit) {
+    const menu = VALID_STYLES.map((s) => {
+      const marker = s === state.runtime.style ? " (current)" : "";
+      return `${s.padEnd(7)} - ${STYLE_BLURBS[s]}${marker}`;
+    });
+    const picked = await ctx.ui.select(`Status bar style (current: ${state.runtime.style}):`, menu);
+    if (!picked) return;
+    styleKey = picked.split(" ")[0].trim();
+  } else {
+    styleKey = resolveStyleKey(first);
+  }
+
+  if (styleKey === "off") {
+    revertToNative(ctx, state);
+    return;
+  }
+
+  if (styleKey === "custom") {
+    await handleCustomCommand(ctx, tokens.slice(1), forceLocal, state);
+    return;
+  }
+
+  let isFullFooter: boolean;
+  if (second === "status" || second === "status-only") {
+    isFullFooter = false;
+  } else if (second === "full" || second === "full-footer") {
+    isFullFooter = true;
+  } else if (explicit) {
+    isFullFooter = state.runtime.fullFooter;
+  } else {
+    const scopeChoice = await ctx.ui.select("Choose scope:", [
+      "status-only - Beautify extension status badges only (keeps native Pi footer)",
+      "full-footer - Transform full footer (branch, Pi telemetry, folded badges, live spinners)",
+    ]);
+    if (!scopeChoice) return;
+    isFullFooter = scopeChoice.startsWith("full-footer");
+  }
+
+  applyAndPersist(ctx, styleKey, isFullFooter, undefined, forceLocal, state);
 }

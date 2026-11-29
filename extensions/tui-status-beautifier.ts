@@ -1,92 +1,70 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { beautifyStatus, isSpinningStatus } from "./lib/render/status";
-import { loadConfig } from "./lib/config/settings";
-import { createFooterFactory } from "./lib/render/footer";
-import { applyConfig, lastRenderedStatus, originalStatuses, runtime } from "./lib/state";
-import { runBeautify } from "./lib/command";
-import { VALID_STYLES } from "./lib/theme/presets";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { VALID_STYLES } from "./lib/presets";
+import { BeautifierState, applyConfig, createBeautifierState, loadConfig } from "./lib/config";
+import { formatBadge } from "./lib/badge";
+import { createFooterFactory } from "./lib/footer";
+import { getBeautifyCompletions, runBeautify } from "./lib/command";
 
-// Public surface kept on the entry module so tests and downstream imports keep
-// resolving from a single path.
-export { beautifyStatus, isSpinningStatus, GENERIC_IDLE_WORDS } from "./lib/render/status";
-export type { BeautifyStatusOptions } from "./lib/render/status";
-export { getStringWidth, isFullWidth, sliceToVisualWidth, padToVisualWidth } from "./lib/core/width";
-export { formatFoldedBadges } from "./lib/core/fold";
-export type { Badge } from "./lib/core/fold";
-export { renderBeautifiedFooter, createFooterFactory } from "./lib/render/footer";
-export {
-  loadConfig,
-  sanitizeCustomConfig,
-  writeBeautifierSettings,
-  removeBeautifierSettings,
-  settingsPaths,
-  normalizeStoredStyle,
-} from "./lib/config/settings";
-export { runtime, applyConfig, resetRuntime } from "./lib/state";
-export {
-  BUILTIN_PRESETS,
-  VALID_STYLES,
-  STYLE_ALIASES,
-  OFF_STYLES,
-  resolveStyleKey,
-  resolveSeparator,
-  styleSeparator,
-  getPreset,
-} from "./lib/theme/presets";
-export { runBeautify, STYLE_MENU } from "./lib/command";
-export type { CustomStyleConfig } from "./lib/theme/presets";
-export type { ResolvedConfig } from "./lib/config/settings";
+type StatusSetter = ((key: string, value: string | undefined) => void) & {
+  __beautifierHooked?: boolean;
+};
 
-export default function (pi: ExtensionAPI) {
-  pi.on("session_start", async (_event: any, ctx: any) => {
-    if (!ctx.hasUI || !ctx.ui) return;
+function installStatusWrapper(ctx: ExtensionContext, state: BeautifierState): void {
+  const ui = ctx.ui;
+  const original = ui.setStatus as StatusSetter | undefined;
+  if (!original || original.__beautifierHooked) return;
 
-    applyConfig(loadConfig(ctx.cwd || process.cwd()));
+  const wrapped: StatusSetter = function (key: string, value: string | undefined): void {
+    state.rawStatuses.set(key, value);
 
-    originalStatuses.clear();
-    lastRenderedStatus.clear();
-
-    // 1. Hook setStatus for clean status badge formatting (always active unless style === "off")
-    const originalSetStatus = ctx.ui.setStatus;
-    if (originalSetStatus && !(originalSetStatus as any).__beautifierHooked) {
-      const wrapped = function (key: string, value: string | undefined) {
-        originalStatuses.set(key, value);
-
-        const beautified = beautifyStatus(key, value, ctx.ui.theme, runtime.style, runtime.custom);
-
-        // The spinner advances with wall-clock time, so only spinner-bearing
-        // badges bypass the dirty check. Everything else is compared by value.
-        const frame = isSpinningStatus(value) ? Math.floor(Date.now() / 300) : 0;
-        const cacheKey = `${key}:${runtime.style}`;
-        const fingerprint = frame ? `${frame}|${beautified}` : beautified;
-        if (lastRenderedStatus.get(cacheKey) === fingerprint) {
-          return;
-        }
-        lastRenderedStatus.set(cacheKey, fingerprint);
-
-        return originalSetStatus.call(ctx.ui, key, beautified);
-      };
-      (wrapped as any).__beautifierHooked = true;
-      ctx.ui.setStatus = wrapped;
+    // When custom fullFooter is active, leave FooterDataProvider raw so its render()
+    // formats every badge in a single pass with zero double-parsing or ANSI pollution.
+    if (state.runtime.style === "off" || state.runtime.fullFooter || value === undefined) {
+      state.lastRenderedStatus.delete(`${key}:${state.runtime.style}`);
+      original.call(ui, key, value);
+      return;
     }
 
-    // 2. Hook setFooter only for the full-footer scope. It ships enabled (fullFooter: true in
-    // the default config); `/beautify <style> status` turns it back off and restores Pi's
-    // native top two lines untouched.
-    if (typeof (ctx.ui as any).setFooter === "function") {
-      if (runtime.fullFooter && runtime.style !== "off") {
-        (ctx.ui as any).setFooter(createFooterFactory(ctx));
-      } else {
-        (ctx.ui as any).setFooter(undefined); // Restore native Pi footer
-      }
+    const badge = formatBadge(key, value, ui.theme, state.runtime.style, state.runtime.custom);
+    const out = badge ? badge.rendered : "";
+    const cacheKey = `${key}:${state.runtime.style}`;
+    const fingerprint = badge?.isSpinning ? `${Math.floor(Date.now() / 300)}|${out}` : out;
+    if (state.lastRenderedStatus.get(cacheKey) === fingerprint) return;
+    state.lastRenderedStatus.set(cacheKey, fingerprint);
+
+    original.call(ui, key, out);
+  };
+
+  wrapped.__beautifierHooked = true;
+  ui.setStatus = wrapped;
+}
+
+export default function (pi: ExtensionAPI): void {
+  const state = createBeautifierState();
+
+  pi.on("session_start", async (_event, ctx) => {
+    if (!ctx.hasUI || !ctx.ui) return;
+
+    applyConfig(loadConfig(ctx.cwd || process.cwd()), undefined, state.runtime);
+    state.rawStatuses.clear();
+    state.lastRenderedStatus.clear();
+
+    installStatusWrapper(ctx, state);
+
+    if (typeof ctx.ui.setFooter === "function") {
+      ctx.ui.setFooter(
+        state.runtime.fullFooter && state.runtime.style !== "off"
+          ? createFooterFactory(ctx, state)
+          : undefined
+      );
     }
   });
 
-  // Dynamic status bar style controller registry
   pi.registerCommand("beautify", {
-    description: `Choose TUI status bar style or customize with AI (/beautify [${VALID_STYLES.join("|")}])`,
-    handler: async (args: string, ctx: any) => {
-      await runBeautify(pi, args, ctx);
+    description: `Format Pi status badges & footer (/beautify [${VALID_STYLES.join("|")}|footer|help])`,
+    getArgumentCompletions: getBeautifyCompletions,
+    handler: async (args, ctx) => {
+      await runBeautify(pi, args, ctx, state);
     },
   });
 }

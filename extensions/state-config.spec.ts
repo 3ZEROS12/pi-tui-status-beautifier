@@ -1,30 +1,25 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import * as fs from "fs";
-import * as os from "os";
-import * as path from "path";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import type { ExtensionAPI, ExtensionContext, SessionStartEvent } from "@earendil-works/pi-coding-agent";
+import initExtension from "./tui-status-beautifier";
 import {
-  beautifyStatus,
-  getStringWidth,
-  formatFoldedBadges,
-  renderBeautifiedFooter,
-  type Badge,
-  loadConfig,
-  writeBeautifierSettings,
-  removeBeautifierSettings,
-  resolveStyleKey,
-  settingsPaths,
   applyConfig,
+  loadConfig,
+  rawStatuses,
+  removeBeautifierSettings,
   resetRuntime,
   runtime,
-  runBeautify,
-  STYLE_MENU,
-  VALID_STYLES,
-  getPreset,
-  resolveSeparator,
-  styleSeparator,
-} from "./tui-status-beautifier";
+  settingsPaths,
+  writeBeautifierSettings,
+} from "./lib/config";
+import { renderBeautifiedFooter } from "./lib/footer";
+import { getBeautifyCompletions, runBeautify, STYLE_MENU } from "./lib/command";
+import { VALID_STYLES } from "./lib/presets";
+import type { ThemeLike } from "./lib/badge";
 
-const mockTheme = {
+const mockTheme: ThemeLike = {
   fg: (color: string, text: string) => `[${color}]${text}[/color]`,
   inverse: (text: string) => `[inv]${text}[/inv]`,
 };
@@ -53,10 +48,10 @@ beforeEach(() => {
   project = fs.mkdtempSync(path.join(os.tmpdir(), "beautifier-proj-"));
   process.env.HOME = home;
   process.env.USERPROFILE = home;
-  // settingsPaths() prefers these over HOME, so leaving them set makes every global write
-  // in this suite land in the developer's real ~/.pi/agent/settings.json.
   delete process.env.PI_CODING_AGENT_DIR;
   delete process.env.PI_CONFIG_DIR;
+  rawStatuses.clear();
+  resetRuntime();
 });
 
 afterEach(() => {
@@ -70,459 +65,265 @@ afterEach(() => {
   else process.env.PI_CONFIG_DIR = previousConfigDir;
   fs.rmSync(home, { recursive: true, force: true });
   fs.rmSync(project, { recursive: true, force: true });
+  rawStatuses.clear();
 });
 
-describe("Config resolution is pure and hierarchical", () => {
-  it("does not mutate runtime state when read", () => {
-    writeJson(localSettings(), { beautifier: { style: "tokyo" } });
-    runtime.style = "minimal";
-
+describe("Config Resolution, Opt-in Defaults & Safe Settings Writes", () => {
+  it("defaults to status-only (fullFooter=false) without polluting native Pi footer", () => {
     const cfg = loadConfig(project);
-    expect(cfg.style).toBe("tokyo");
-
-    // Regression guard: loadConfig used to write these globals, which reverted
-    // the style the user had just picked in /beautify.
-    expect(runtime.style).toBe("minimal");
+    expect(cfg.style).toBe("claude");
+    expect(cfg.fullFooter).toBe(false);
+    expect(cfg.hasLocalOverride).toBe(false);
   });
 
-  it("local style overrides global, global fullFooter is inherited", () => {
-    writeJson(globalSettings(), { beautifier: { style: "claude", fullFooter: true } });
+  it("writes to global settings even if local .pi/settings.json exists without beautifier", () => {
+    writeJson(localSettings(), { model: "sonnet" });
+    const cfg = loadConfig(project);
+    expect(cfg.targetSettingsPath).toBe(globalSettings());
+
+    writeJson(localSettings(), { model: "sonnet", beautifier: { style: "nord" } });
+    expect(loadConfig(project).targetSettingsPath).toBe(localSettings());
+  });
+
+  it("does not mutate runtime state when read and migrates retired presets cleanly", () => {
+    writeJson(localSettings(), { beautifier: { style: "tokyo" } });
+    runtime.style = "stream";
+
+    const cfg = loadConfig(project);
+    expect(cfg.style).toBe("nord");
+    expect(runtime.style).toBe("stream");
+  });
+
+  it("local style overrides global and inherits fullFooter without losing custom config on style change", () => {
+    writeJson(globalSettings(), { beautifier: { style: "claude", fullFooter: true, custom: { separator: " | " } } });
     writeJson(localSettings(), { beautifier: { style: "nord" } });
 
     const cfg = loadConfig(project);
     expect(cfg.style).toBe("nord");
     expect(cfg.fullFooter).toBe(true);
+    expect(cfg.custom?.separator).toBe(" | ");
+
+    writeBeautifierSettings(globalSettings(), "stream", false);
+    const reloadedGlobal = JSON.parse(fs.readFileSync(globalSettings(), "utf-8"));
+    expect(reloadedGlobal.beautifier.custom).toEqual({ separator: " | " });
   });
 
-  it("resolves retired preset names from disk to their surviving preset", () => {
-    writeJson(localSettings(), { beautifier: { style: "matrix" } });
-    expect(loadConfig(project).style).toBe("tokyo");
+  it("removeBeautifierSettings deletes beautifier from both local and global while keeping sibling keys", () => {
+    writeJson(globalSettings(), { theme: "dark", beautifier: { style: "claude" } });
+    writeJson(localSettings(), { customSetting: true, beautifier: { style: "nord" } });
 
-    writeJson(localSettings(), { beautifier: { style: "powerline" } });
-    expect(loadConfig(project).style).toBe("nord");
-
-    writeJson(localSettings(), { beautifier: { style: "glass" } });
-    expect(loadConfig(project).style).toBe("nord");
-  });
-
-  it("targets the local settings file when one exists", () => {
-    writeJson(globalSettings(), { beautifier: { style: "claude" } });
-    writeJson(localSettings(), { other: true });
-
-    expect(loadConfig(project).targetSettingsPath).toBe(localSettings());
-  });
-});
-
-describe("Apply / revert keep runtime state authoritative", () => {
-  it("applies a style change immediately without re-reading disk", () => {
-    writeJson(localSettings(), { beautifier: { style: "minimal" } });
-
-    const cfg = loadConfig(project);
-    applyConfig(cfg, { style: "nord", fullFooter: false });
-
-    expect(runtime.style).toBe("nord");
-    expect(beautifyStatus("chrome", "ready", mockTheme, runtime.style)).toContain("‹");
-  });
-
-  it("applies full-footer on the same tick it is requested", () => {
-    writeJson(localSettings(), { beautifier: { style: "minimal", fullFooter: false } });
-
-    const cfg = loadConfig(project);
-    applyConfig(cfg, { style: "minimal", fullFooter: true });
-
-    expect(runtime.fullFooter).toBe(true);
-  });
-
-  it("revert resets runtime so the next status write is raw", () => {
-    applyConfig({ style: "tokyo", fullFooter: true, targetSettingsPath: "" });
-    resetRuntime();
-
-    expect(runtime.style).toBe("off");
-    expect(runtime.fullFooter).toBe(false);
-    expect(beautifyStatus("chrome", "ready", mockTheme, runtime.style)).toBe("ready");
-  });
-});
-
-describe("Zero-trace settings cleanup", () => {
-  it("removes the global beautifier block even when the local file has no such key", () => {
-    writeJson(globalSettings(), { beautifier: { style: "nord" }, theme: "dark" });
-    writeJson(localSettings(), { other: true });
-
-    const { removed, errors } = removeBeautifierSettings(project);
-
-    expect(errors).toEqual([]);
-    expect(removed).toContain(globalSettings());
-    const globalAfter = JSON.parse(fs.readFileSync(globalSettings(), "utf-8"));
-    expect(globalAfter).not.toHaveProperty("beautifier");
-    expect(globalAfter.theme).toBe("dark");
-  });
-
-  it("leaves files untouched when no beautifier key exists anywhere", () => {
-    writeJson(globalSettings(), { theme: "dark" });
-
-    const { removed, errors } = removeBeautifierSettings(project);
-
-    expect(removed).toEqual([]);
-    expect(errors).toEqual([]);
+    const res = removeBeautifierSettings(project);
+    expect(res.removed).toHaveLength(2);
     expect(JSON.parse(fs.readFileSync(globalSettings(), "utf-8"))).toEqual({ theme: "dark" });
-  });
-
-  it("round-trips a written style through loadConfig", () => {
-    writeBeautifierSettings(globalSettings(), "glow", true);
-
-    const cfg = loadConfig(project);
-    expect(cfg.style).toBe("glow");
-    expect(cfg.fullFooter).toBe(true);
+    expect(JSON.parse(fs.readFileSync(localSettings(), "utf-8"))).toEqual({ customSetting: true });
+    expect(settingsPaths(project).globalPath).toBe(globalSettings());
   });
 });
 
-describe("Preset aliases", () => {
-  it("maps retired names to the surviving preset without keeping duplicates", () => {
-    expect(resolveStyleKey("matrix")).toBe("tokyo");
-    expect(resolveStyleKey("powerline")).toBe("nord");
-    expect(resolveStyleKey("glass")).toBe("nord");
-    expect(resolveStyleKey("default")).toBe("off");
-  });
-
-  it("renders retired names byte-identically to their survivor", () => {
-    expect(beautifyStatus("chrome", "ready", mockTheme, "matrix")).toBe(
-      beautifyStatus("chrome", "ready", mockTheme, "tokyo")
-    );
-    expect(beautifyStatus("chrome", "ready", mockTheme, "powerline")).toBe(
-      beautifyStatus("chrome", "ready", mockTheme, "nord")
-    );
-  });
-});
-
-describe("Terminal cell width", () => {
-  it("treats dingbats and geometric shapes as single-cell", () => {
-    for (const glyph of ["✓", "✗", "✦", "▲", "◆", "●", "❯", "‹", "›", "⌖", "⌬", "⇄"]) {
-      expect(getStringWidth(glyph)).toBe(1);
-    }
-  });
-
-  it("counts emoji presentation, keycaps and ZWJ sequences correctly", () => {
-    expect(getStringWidth("❤️")).toBe(2);
-    expect(getStringWidth("1️⃣")).toBe(2);
-    expect(getStringWidth("👨‍👩‍👧")).toBe(2);
-    expect(getStringWidth("🇨🇳")).toBe(2);
-  });
-
-  it("counts combining marks as zero width", () => {
-    expect(getStringWidth("e\u0301")).toBe(1);
-    expect(getStringWidth("a\u0300\u0323")).toBe(1);
-  });
-
-  it("keeps CJK, Kana and Hangul at two cells", () => {
-    expect(getStringWidth("测试")).toBe(4);
-    expect(getStringWidth("こんにちは")).toBe(10);
-    expect(getStringWidth("안녕하세요")).toBe(10);
-  });
-});
-
-describe("Badge folding boundaries", () => {
-  const badges = [
-    { key: "alpha", val: "ready", rendered: "alpha", isHighPriority: false },
-    { key: "beta", val: "ready", rendered: "beta", isHighPriority: false },
-    { key: "gamma", val: "ready", rendered: "gamma", isHighPriority: false },
-  ];
-
-  it("keeps every badge at the exact joined width", () => {
-    // alpha(5) + 2 + beta(4) + 2 + gamma(5) = 18
-    const out = formatFoldedBadges(badges, 18, null);
-    expect(out).toBe("alpha  beta  gamma");
-  });
-
-  it("folds at one column below the joined width", () => {
-    const out = formatFoldedBadges(badges, 17, null);
-    expect(out).toContain("(+2 idle)");
-    expect(getStringWidth(out)).toBeLessThanOrEqual(17);
-  });
-
-  it("never exceeds maxWidth across a width sweep", () => {
-    for (let width = 8; width <= 120; width++) {
-      const out = formatFoldedBadges(badges, width, null);
-      expect(getStringWidth(out)).toBeLessThanOrEqual(width);
-    }
-  });
-
-  it("never exceeds maxWidth when high-priority badges alone overflow", () => {
-    const highs = [
-      { key: "a", val: "error", rendered: "aaaaaaaaaaaaaaaaaaaa", isHighPriority: true },
-      { key: "b", val: "error", rendered: "bbbbbbbbbbbbbbbbbbbb", isHighPriority: true },
-      { key: "c", val: "ready", rendered: "cccc", isHighPriority: false },
-    ];
-    for (let width = 8; width <= 60; width++) {
-      const out = formatFoldedBadges(highs, width, null);
-      expect(getStringWidth(out)).toBeLessThanOrEqual(width);
-    }
-  });
-
-  it("keeps high-priority badges and folds idle ones when both fit", () => {
-    const mixed = [
-      { key: "toolflow", val: "running", rendered: "toolflow", isHighPriority: true },
-      { key: "alpha", val: "ready", rendered: "alpha", isHighPriority: false },
-      { key: "beta", val: "ready", rendered: "beta", isHighPriority: false },
-    ];
-    // toolflow(8) + 2 + alpha(5) + 2 + beta(4) = 21 > 20, so folding kicks in.
-    const out = formatFoldedBadges(mixed, 20, null);
-    expect(out).toContain("toolflow");
-    expect(out).toContain("(+2 idle)");
-  });
-
-  it("returns an empty string for no badges", () => {
-    expect(formatFoldedBadges([], 80, null)).toBe("");
-  });
-});
-
-describe("One-shot /beautify command arguments", () => {
-  it("applies /beautify claude status directly without prompting scope", async () => {
-    const selectMock = vi.fn();
-    const setStatusMock = vi.fn();
-    const setFooterMock = vi.fn();
-    const notifyMock = vi.fn();
-    const mockCtx = {
-      hasUI: true,
+describe("/beautify Command Flow, Direct Custom JSON Editor & Completions", () => {
+  it("supports status-only default, /beautify footer toggles, and explicit scope switches", async () => {
+    applyConfig(loadConfig(project));
+    const setFooter = vi.fn();
+    const notify = vi.fn();
+    const ctx = {
       cwd: project,
-      ui: {
-        select: selectMock,
-        setStatus: setStatusMock,
-        setFooter: setFooterMock,
-        notify: notifyMock,
-      },
-    };
-
-    await runBeautify(null, "claude status", mockCtx);
-
-    expect(selectMock).not.toHaveBeenCalled();
-    expect(runtime.style).toBe("claude");
-    expect(runtime.fullFooter).toBe(false);
-    expect(setFooterMock).toHaveBeenCalledWith(undefined);
-    expect(notifyMock).toHaveBeenCalledWith(
-      expect.stringContaining("claude (Status Only)"),
-      "info"
-    );
-
-    // Persisted to project settings
-    const cfg = loadConfig(project);
-    expect(cfg.style).toBe("claude");
-    expect(cfg.fullFooter).toBe(false);
-  });
-
-  it("applies /beautify nord full directly without prompting scope", async () => {
-    const selectMock = vi.fn();
-    const setStatusMock = vi.fn();
-    const setFooterMock = vi.fn();
-    const notifyMock = vi.fn();
-    const mockCtx = {
       hasUI: true,
-      cwd: project,
       ui: {
-        select: selectMock,
-        setStatus: setStatusMock,
-        setFooter: setFooterMock,
-        notify: notifyMock,
+        theme: mockTheme,
+        setStatus: vi.fn(),
+        setFooter,
+        notify,
+        select: vi.fn(),
       },
-    };
+    } as never;
 
-    await runBeautify(null, "nord full", mockCtx);
-
-    expect(selectMock).not.toHaveBeenCalled();
+    await runBeautify(null, "nord", ctx);
     expect(runtime.style).toBe("nord");
+    expect(runtime.fullFooter).toBe(false);
+    expect(setFooter).toHaveBeenLastCalledWith(undefined);
+
+    await runBeautify(null, "footer on", ctx);
     expect(runtime.fullFooter).toBe(true);
-    expect(setFooterMock).toHaveBeenCalledWith(expect.any(Function));
-    expect(notifyMock).toHaveBeenCalledWith(
-      expect.stringContaining("nord (Full-Footer)"),
-      "info"
-    );
+    expect(setFooter).toHaveBeenLastCalledWith(expect.any(Function));
 
-    const cfg = loadConfig(project);
-    expect(cfg.style).toBe("nord");
-    expect(cfg.fullFooter).toBe(true);
-  });
-
-  it("applies /beautify tokyo directly preserving active scope without prompting", async () => {
-    const selectMock = vi.fn();
-    const mockCtx = {
-      hasUI: true,
-      cwd: project,
-      ui: {
-        select: selectMock,
-        setStatus: vi.fn(),
-        setFooter: vi.fn(),
-        notify: vi.fn(),
-      },
-    };
-
-    runtime.fullFooter = true;
-    await runBeautify(null, "tokyo", mockCtx);
-
-    expect(selectMock).not.toHaveBeenCalled();
-    expect(runtime.style).toBe("tokyo");
-    expect(runtime.fullFooter).toBe(true);
-  });
-
-  it("supports aliases status-only and full-footer", async () => {
-    const selectMock = vi.fn();
-    const mockCtx = {
-      hasUI: true,
-      cwd: project,
-      ui: {
-        select: selectMock,
-        setStatus: vi.fn(),
-        setFooter: vi.fn(),
-        notify: vi.fn(),
-      },
-    };
-
-    await runBeautify(null, "stream status-only", mockCtx);
-    expect(selectMock).not.toHaveBeenCalled();
+    await runBeautify(null, "stream status", ctx);
     expect(runtime.style).toBe("stream");
     expect(runtime.fullFooter).toBe(false);
-
-    await runBeautify(null, "linear full-footer", mockCtx);
-    expect(selectMock).not.toHaveBeenCalled();
-    expect(runtime.style).toBe("linear");
-    expect(runtime.fullFooter).toBe(true);
-  });
-});
-
-describe("3-Tier Badge Compaction & Configuration Lifecycle", () => {
-  it("beautifyStatus strips ready while keeping chrome and ‹◆›, whereas toolflow preserves -1.4k in compact mode", () => {
-    const chromeCompact =
-      beautifyStatus("chrome", "ready", mockTheme, "nord", undefined, { compact: true }) || "";
-    expect(chromeCompact).toContain("chrome");
-    expect(chromeCompact).toContain("‹");
-    expect(chromeCompact).toContain("◆");
-    expect(chromeCompact).toContain("›");
-    expect(chromeCompact).not.toContain("ready");
-
-    const toolflowCompact =
-      beautifyStatus("toolflow", "⌬ -1.4k", mockTheme, "nord", undefined, { compact: true }) || "";
-    expect(toolflowCompact).toContain("toolflow");
-    expect(toolflowCompact).toContain("-1.4k");
+    expect(setFooter).toHaveBeenLastCalledWith(undefined);
   });
 
-  it("formatFoldedBadges Tier 2 keeps all badges visible in compact form at intermediate terminal widths before falling back to Tier 3 (+N idle)", () => {
-    const badges: Badge[] = [
-      {
-        key: "chrome",
-        val: "ready",
-        rendered: "chrome ❯ ● ready",
-        width: 16,
-        compactRendered: "chrome ❯ ●",
-        compactWidth: 10,
-        isHighPriority: false,
-      },
-      {
-        key: "plan",
-        val: "ready",
-        rendered: "plan ❯ ● ready",
-        width: 14,
-        compactRendered: "plan ❯ ●",
-        compactWidth: 8,
-        isHighPriority: false,
-      },
-      {
-        key: "toolflow",
-        val: "running",
-        rendered: "toolflow ❯ ◐ 1/3",
-        width: 16,
-        compactRendered: "toolflow ❯ ◐ 1/3",
-        compactWidth: 16,
-        isHighPriority: true,
-      },
-    ];
+  it("opens ctx.ui.editor for custom JSON instead of hijacking conversation, and reactivates existing custom directly", async () => {
+    applyConfig(loadConfig(project));
+    const editorMock = vi.fn().mockResolvedValue(
+      JSON.stringify({ separator: " | ", glyphs: { success: "+" } })
+    );
+    const sendUserMessage = vi.fn();
+    const notify = vi.fn();
 
-    // Tier 1 (Full): width 55 >= 50 -> All 3 full badges visible
-    const tier1 = formatFoldedBadges(badges, 55, mockTheme);
-    expect(tier1).toContain("chrome ❯ ● ready");
-    expect(tier1).toContain("plan ❯ ● ready");
-    expect(tier1).toContain("toolflow ❯ ◐ 1/3");
-    expect(tier1).not.toContain("idle");
-
-    // Tier 2 (Compact): intermediate width 42 (compact joined = 38 <= 42 < 50 full)
-    const tier2 = formatFoldedBadges(badges, 42, mockTheme);
-    expect(tier2).toContain("chrome ❯ ●");
-    expect(tier2).toContain("plan ❯ ●");
-    expect(tier2).toContain("toolflow ❯ ◐ 1/3");
-    expect(tier2).not.toContain("ready");
-    expect(tier2).not.toContain("idle");
-
-    // Tier 3 (Folded): width 30 < 38 -> falls back to priority folding
-    const tier3 = formatFoldedBadges(badges, 30, mockTheme);
-    expect(tier3).toContain("toolflow ❯ ◐ 1/3");
-    expect(tier3).toContain("(+2 idle)");
-    expect(tier3).not.toContain("chrome");
-  });
-
-  it("renderBeautifiedFooter uses Tier 2 compaction on medium-width terminals so idle plugins stay visible as compact glyph badges", () => {
-    const mockFooterData = {
-      getGitBranch: () => "main",
-      getExtensionStatuses: () =>
-        new Map([
-          ["pi-control-chrome", "ready"],
-          ["plan", "ready"],
-          ["toolflow", "running 1/3"],
-        ]),
-    };
-    const mockCtx = {
+    const ctx = {
       cwd: project,
-      model: { id: "claude-3.5" },
-      sessionManager: { getBranch: () => [] },
+      hasUI: true,
+      ui: {
+        theme: mockTheme,
+        editor: editorMock,
+        setStatus: vi.fn(),
+        setFooter: vi.fn(),
+        notify,
+      },
+    } as never;
+
+    // 1. First `/beautify custom` with none configured opens editor
+    await runBeautify({ sendUserMessage }, "custom", ctx);
+    expect(editorMock).toHaveBeenCalledTimes(1);
+    expect(sendUserMessage).not.toHaveBeenCalled();
+    expect(runtime.style).toBe("custom");
+    expect(runtime.custom?.separator).toBe(" | ");
+
+    // 2. Switch to claude, then `/beautify custom` again -> switches directly without reopening editor
+    await runBeautify(null, "claude", ctx);
+    expect(runtime.style).toBe("claude");
+    await runBeautify(null, "custom", ctx);
+    expect(runtime.style).toBe("custom");
+    expect(editorMock).toHaveBeenCalledTimes(1);
+
+    // 3. `/beautify custom edit` with bad JSON warns cleanly without overwriting custom config
+    editorMock.mockResolvedValueOnce("{ invalid json");
+    await runBeautify(null, "custom edit", ctx);
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining("Invalid JSON"), "warning");
+    expect(runtime.custom?.separator).toBe(" | ");
+  });
+
+  it("/beautify off removes settings cleanly and emits STYLE_MENU + argument completions", async () => {
+    writeJson(globalSettings(), { beautifier: { style: "nord", fullFooter: true } });
+    applyConfig(loadConfig(project));
+    rawStatuses.set("anchor", "⌖ 3");
+
+    const setStatus = vi.fn();
+    const setFooter = vi.fn();
+    const ctx = {
+      cwd: project,
+      hasUI: true,
+      ui: { theme: mockTheme, setStatus, setFooter, notify: vi.fn() },
+    } as never;
+
+    await runBeautify(null, "off", ctx);
+    expect(runtime.style).toBe("off");
+    expect(setFooter).toHaveBeenLastCalledWith(undefined);
+    expect(setStatus).toHaveBeenCalledWith("anchor", "⌖ 3");
+    expect(JSON.parse(fs.readFileSync(globalSettings(), "utf-8"))).toEqual({});
+
+    expect(STYLE_MENU.map((l) => l.split(" ")[0].trim())).toEqual([...VALID_STYLES]);
+    expect(getBeautifyCompletions("no")?.map((i) => i.value)).toEqual(["nord"]);
+    expect(getBeautifyCompletions("nord ")?.map((i) => i.label)).toEqual(["status", "full", "--local"]);
+    expect(getBeautifyCompletions("custom ")?.map((i) => i.label)).toEqual(["edit"]);
+  });
+});
+
+describe("Extension Lifecycle Integration", () => {
+  it("keeps FooterDataProvider raw in fullFooter mode and passes raw values cleanly through setStatus", async () => {
+    writeJson(globalSettings(), { beautifier: { style: "claude", fullFooter: true } });
+
+    let sessionHandler: ((event: SessionStartEvent, ctx: ExtensionContext) => Promise<void>) | undefined;
+    const pi = {
+      on: (_ev: string, fn: typeof sessionHandler) => {
+        sessionHandler = fn;
+      },
+      registerCommand: vi.fn(),
+    } as unknown as ExtensionAPI;
+
+    initExtension(pi);
+
+    const hostStatuses = new Map<string, string>();
+    let installedFactory: unknown;
+    const ui = {
+      theme: mockTheme,
+      setStatus: (k: string, v: string | undefined) => {
+        if (v === undefined) hostStatuses.delete(k);
+        else hostStatuses.set(k, v);
+      },
+      setFooter: (factory: ((tui: never, theme: never, data: never) => unknown) | undefined) => {
+        installedFactory = factory?.(
+          { requestRender: vi.fn() } as never,
+          mockTheme as never,
+          {
+            getGitBranch: () => "main",
+            getExtensionStatuses: () => hostStatuses,
+            getAvailableProviderCount: () => 1,
+          } as never
+        ) as never;
+      },
+      notify: vi.fn(),
     };
+    const ctx = {
+      cwd: project,
+      hasUI: true,
+      ui,
+      model: { id: "claude-sonnet" },
+      sessionManager: { getEntries: () => [] },
+    } as unknown as ExtensionContext;
 
-    // 1. Wide terminal (width = 80): Tier 1 Full (all visible, includes "ready")
-    const wideLines = renderBeautifiedFooter(80, null, mockTheme, mockFooterData, mockCtx, "stream");
-    const cleanWide = wideLines[1].replace(/\[\/?\w+\]/g, "");
-    expect(cleanWide).toContain("chrome");
-    expect(cleanWide).toContain("plan");
-    expect(cleanWide).toContain("toolflow");
-    expect(cleanWide).toContain("ready");
-    expect(cleanWide).not.toContain("idle");
+    await sessionHandler?.({ type: "session_start", reason: "startup" }, ctx);
+    ui.setStatus("toolflow", "[1/3] Implementing · ~850 saved");
 
-    // 2. Medium terminal (width = 50): Tier 2 Compact (all visible as compact glyph badges without folding into idle)
-    const medLines = renderBeautifiedFooter(50, null, mockTheme, mockFooterData, mockCtx, "stream");
-    const cleanMed = medLines[1].replace(/\[\/?\w+\]/g, "");
-    expect(cleanMed).toContain("chrome");
-    expect(cleanMed).toContain("plan");
-    expect(cleanMed).toContain("toolflow");
-    expect(cleanMed).not.toContain("ready");
-    expect(cleanMed).not.toContain("idle");
+    // Host map stays raw in fullFooter mode (never double-wrapped with ANSI/tags!)
+    expect(hostStatuses.get("toolflow")).toBe("[1/3] Implementing · ~850 saved");
+    expect(installedFactory).toBeDefined();
 
-    // 3. Narrow terminal (width = 33): Tier 3 Folded (compact badges exceed budget, folds idle into (+2 idle))
-    const narrowLines = renderBeautifiedFooter(33, null, mockTheme, mockFooterData, mockCtx, "stream");
-    const cleanNarrow = narrowLines[1].replace(/\[\/?\w+\]/g, "");
-    expect(cleanNarrow).toContain("toolflow");
-    expect(cleanNarrow).toContain("(+2 idle)");
-  });
-});
-
-describe("Settings path resolution stays inside the sandbox", () => {
-  it("ignores a stale PI_CODING_AGENT_DIR and resolves under the temp HOME", () => {
-    const paths = settingsPaths(project);
-    expect(paths.globalPath.startsWith(home)).toBe(true);
-    expect(paths.globalPath).toBe(globalSettings());
-    expect(paths.localPath).toBe(path.join(project, ".pi", "settings.json"));
-  });
-});
-
-describe("style surface stays generated, not hand-listed", () => {
-  it("STYLE_MENU covers every selectable style exactly once, in VALID_STYLES order", () => {
-    const menuStyles = STYLE_MENU.map((line) => line.split(" ")[0].trim());
-    expect(menuStyles).toEqual([...VALID_STYLES]);
+    const lines = renderBeautifiedFooter(
+      60,
+      null,
+      mockTheme,
+      { getGitBranch: () => "main", getExtensionStatuses: () => hostStatuses },
+      ctx as never,
+      "claude"
+    );
+    expect(lines[1]).toContain("toolflow");
+    expect(lines[1]).toContain("[1/3] Implementing");
   });
 
-  it("every preset resolves to one separator, dimmed only when it is a glyph", () => {
-    const fg = vi.fn((_state: string, text: string) => `<${text}>`);
-    for (const style of VALID_STYLES) {
-      if (style === "custom" || style === "off") continue;
-      const preset = getPreset(style);
-      const sep = resolveSeparator(preset);
-      expect(sep.length).toBeGreaterThan(0);
-      const styled = styleSeparator(sep, { fg });
-      const isGlyph = /[│⁝❯»]/.test(sep);
-      expect(styled).toBe(isGlyph ? `<${sep}>` : sep);
+  it("isolates runtime state across separate extension factory instances", async () => {
+    const projA = fs.mkdtempSync(path.join(os.tmpdir(), "beautifier-inst-a-"));
+    const projB = fs.mkdtempSync(path.join(os.tmpdir(), "beautifier-inst-b-"));
+    try {
+      writeJson(path.join(projA, ".pi", "settings.json"), { beautifier: { style: "nord", fullFooter: false } });
+      writeJson(path.join(projB, ".pi", "settings.json"), { beautifier: { style: "stream", fullFooter: false } });
+
+      let startA: ((event: SessionStartEvent, ctx: ExtensionContext) => Promise<void>) | undefined;
+      let startB: ((event: SessionStartEvent, ctx: ExtensionContext) => Promise<void>) | undefined;
+      initExtension({
+        on: (_e: string, fn: typeof startA) => { startA = fn; },
+        registerCommand: vi.fn(),
+      } as unknown as ExtensionAPI);
+      initExtension({
+        on: (_e: string, fn: typeof startB) => { startB = fn; },
+        registerCommand: vi.fn(),
+      } as unknown as ExtensionAPI);
+
+      const outA = new Map<string, string | undefined>();
+      const outB = new Map<string, string | undefined>();
+      const ctxA = {
+        cwd: projA,
+        hasUI: true,
+        ui: { theme: mockTheme, setStatus: (k: string, v: string | undefined) => outA.set(k, v), notify: vi.fn() },
+      } as unknown as ExtensionContext;
+      const ctxB = {
+        cwd: projB,
+        hasUI: true,
+        ui: { theme: mockTheme, setStatus: (k: string, v: string | undefined) => outB.set(k, v), notify: vi.fn() },
+      } as unknown as ExtensionContext;
+
+      await startA?.({ type: "session_start", reason: "startup" }, ctxA);
+      await startB?.({ type: "session_start", reason: "startup" }, ctxB);
+
+      ctxA.ui.setStatus("anchor", "⌖ 2");
+      ctxB.ui.setStatus("anchor", "⌖ 5");
+
+      // Nord uses ‹...› while stream uses ❯ without overwriting A's formatting
+      expect(outA.get("anchor")).toContain("‹");
+      expect(outB.get("anchor")).toContain("❯");
+    } finally {
+      fs.rmSync(projA, { recursive: true, force: true });
+      fs.rmSync(projB, { recursive: true, force: true });
     }
   });
 });

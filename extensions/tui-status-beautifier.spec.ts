@@ -1,697 +1,324 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { visibleWidth } from "@earendil-works/pi-tui";
+import {
+  BUILTIN_PRESETS,
+  VALID_STYLES,
+  getPreset,
+  normalizeExtensionName,
+  resolveSeparator,
+  resolveStyleKey,
+  styleSeparator,
+} from "./lib/presets";
+import { sanitizeCustomConfig } from "./lib/config";
 import {
   beautifyStatus,
-  getStringWidth,
-  sliceToVisualWidth,
-  padToVisualWidth,
-  renderBeautifiedFooter,
+  classifyStatus,
+  formatBadge,
   formatFoldedBadges,
-  sanitizeCustomConfig,
+  isSpinningStatus,
   type Badge,
-} from "./tui-status-beautifier";
+  type ThemeLike,
+} from "./lib/badge";
+import {
+  createFooterFactory,
+  formatCwdForFooter,
+  renderBeautifiedFooter,
+  type FooterRenderContext,
+} from "./lib/footer";
 
-describe("TUI Status Beautifier Tests", () => {
-  const mockTheme = {
-    fg: (color: string, text: string) => `[${color}]${text}[/color]`,
-    inverse: (text: string) => `[inv]${text}[/inv]`,
-  };
+const mockTheme: ThemeLike = {
+  fg: (color: string, text: string) => `[${color}]${text}[/color]`,
+  inverse: (text: string) => `[inv]${text}[/inv]`,
+};
 
-  describe("ANSI Escape Sequence Stripping & Metric Extraction", () => {
-    it("should correctly clean parameterized 256-color sequences without parameters leaking", () => {
-      const input = "\x1B[38;5;108mactive\x1B[0m (12)";
-      const output = beautifyStatus("test-extension", input, mockTheme, "minimal");
+const stripTags = (s: string) => s.replace(/\[\/?[\w-]+\]/g, "");
 
-      expect(output).toContain("(12)");
-      expect(output).not.toContain("38");
-      expect(output).not.toContain("5");
-    });
-
-    it("should correctly clean truecolor RGB sequences", () => {
-      const input = "\x1B[38;2;255;0;255mactive\x1B[0m (45)";
-      const output = beautifyStatus("test-extension", input, mockTheme, "minimal");
-
-      expect(output).toContain("(45)");
-      expect(output).not.toContain("255");
-      expect(output).not.toContain("0");
-    });
+describe("Presets & Extension Name Normalization", () => {
+  it("normalizes known names and strips pi- / package suffixes from unknown extensions", () => {
+    expect(normalizeExtensionName("plannotator")).toBe("plan");
+    expect(normalizeExtensionName("pi-control-chrome")).toBe("chrome");
+    expect(normalizeExtensionName("pi-anchor")).toBe("anchor");
+    expect(normalizeExtensionName("@acme/pi-git-extension")).toBe("git");
+    expect(normalizeExtensionName("pi-lsp-plugin")).toBe("lsp");
   });
 
-  describe("Fast-Path Optimization", () => {
-    it("should process simple text correctly and extract fraction metrics", () => {
-      const output = beautifyStatus("my-plugin", "running 5/5", mockTheme, "minimal");
-      expect(output).toContain("my");
-      expect(output).toContain("(5/5)");
-    });
+  it("renders all 4 font-safe presets distinctly and migrates retired style keys", () => {
+    const outClaude = stripTags(beautifyStatus("chrome", "ready", mockTheme, "claude") || "");
+    const outStream = stripTags(beautifyStatus("chrome", "ready", mockTheme, "stream") || "");
+    const outNord = stripTags(beautifyStatus("chrome", "ready", mockTheme, "nord") || "");
+    const outGlow = beautifyStatus("chrome", "ready", mockTheme, "glow") || "";
+
+    expect(outClaude).toBe("chrome · ● (ready)");
+    expect(outStream).toBe("chrome ❯ ✓ (ready)");
+    expect(outNord).toBe("chrome ‹◆ ready›");
+    expect(outGlow).toContain("[inv]");
+    expect(outGlow).toContain("● ready");
+
+    expect(resolveStyleKey("powerline")).toBe("nord");
+    expect(resolveStyleKey("linear")).toBe("stream");
+    expect(resolveStyleKey("default")).toBe("off");
+    expect(new Set([outClaude, outStream, outNord, stripTags(outGlow)]).size).toBe(4);
   });
 
-  describe("Layout Preset Rendering", () => {
-    it("should render stream (default) style with natural compact width", () => {
-      const output = beautifyStatus("test", "active", mockTheme, "stream");
-      expect(output).toContain("test");
-      expect(output).toContain("❯");
-      expect(output).toContain("●");
-      // Natural width: no 6 trailing spaces
-      expect(output).not.toContain("test      ");
+  it("dims both dot and chevron separators cleanly when theme provides fg", () => {
+    const fg = vi.fn((_color: string, text: string) => `<${text}>`);
+    for (const style of VALID_STYLES) {
+      if (style === "custom" || style === "off") continue;
+      const sep = resolveSeparator(getPreset(style));
+      const styled = styleSeparator(sep, { fg });
+      const expectDimmed = /[·│⁝❯»]/.test(sep);
+      expect(styled).toBe(expectDimmed ? `<${sep}>` : sep);
+    }
+    expect(styleSeparator(" · ", { fg })).toBe("< · >");
+    expect(styleSeparator(" ", { fg })).toBe(" ");
+  });
+});
+
+describe("Non-Destructive Badge Parsing & Unified Priority", () => {
+  it("strips ANSI color escapes cleanly without leaking parameter numbers", () => {
+    const rgb = beautifyStatus("ext", "\x1b[38;2;255;0;255mactive\x1b[0m (45)", mockTheme, "claude") || "";
+    const c256 = beautifyStatus("ext", "\x1b[38;5;108mactive\x1b[0m (12)", mockTheme, "stream") || "";
+    expect(rgb).toContain("active (45)");
+    expect(rgb).not.toContain("255");
+    expect(c256).toContain("active (12)");
+    expect(c256).not.toContain("108");
+  });
+
+  it("preserves meaningful text around numbers, symbols, and errors instead of stripping words", () => {
+    const portErr = stripTags(beautifyStatus("server", "error: port 3000 in use", mockTheme, "claude") || "");
+    expect(portErr).toBe("server · ▲ (error: port 3000 in use)");
+
+    const lsp = stripTags(beautifyStatus("lsp", "lsp: tsserver ready", mockTheme, "claude") || "");
+    expect(lsp).toBe("lsp · ● (tsserver ready)");
+
+    const pr = stripTags(beautifyStatus("git", "PR #124 checks ok (3/3)", mockTheme, "claude") || "");
+    expect(pr).toBe("git · ● (PR #124 checks ok (3/3))");
+
+    const question = formatBadge("hint", "why?", mockTheme, "claude");
+    expect(question?.severity).toBe("success");
+  });
+
+  it("preserves ecosystem glyphs without duplicating leading glyphs", () => {
+    const anchor = stripTags(beautifyStatus("anchor", "⌖ 3", mockTheme, "claude") || "");
+    expect(anchor).toBe("anchor · ⌖ (3)");
+
+    const toolflow = stripTags(beautifyStatus("toolflow", "⌬ ~1.2k saved", mockTheme, "claude") || "");
+    expect(toolflow).toBe("toolflow · ⌬ (~1.2k saved)");
+
+    const lingual = stripTags(beautifyStatus("lingual", "[zh ⇄ en · Companion]", mockTheme, "nord") || "");
+    expect(lingual).toBe("lingual ‹⇄ zh ⇄ en · Companion›");
+  });
+
+  it("unifies severity and high-priority classification across paused/offline/stopped/running", () => {
+    expect(classifyStatus("worker", "paused")).toMatchObject({ severity: "warning", isHighPriority: true });
+    expect(classifyStatus("worker", "offline")).toMatchObject({ severity: "error", isHighPriority: true });
+    expect(classifyStatus("worker", "stopped")).toMatchObject({ severity: "error", isHighPriority: true });
+    expect(classifyStatus("subagent", "working")).toMatchObject({ isHighPriority: true, isSpinning: true });
+    expect(classifyStatus("toolflow", "[1/3] Implementing · ~850 saved")).toMatchObject({
+      isHighPriority: true,
+      isSpinning: true,
     });
+    expect(isSpinningStatus("loading...")).toBe(true);
+  });
 
-    it("should render powerline style with angled brackets and diamond glyph", () => {
-      const output = beautifyStatus("chrome", "ready", mockTheme, "powerline");
-      expect(output).toContain("chrome");
-      expect(output).toContain("‹");
-      expect(output).toContain("◆");
-      expect(output).toContain("ready");
-      expect(output).toContain("›");
+  it("clamps overlong CJK details by visual columns and keeps custom inverse width parity", () => {
+    const wide = "\u8A9E".repeat(40);
+    const badge = formatBadge("myplugin", wide, mockTheme, "claude")!;
+    expect(visibleWidth(stripTags(badge.rendered))).toBeLessThanOrEqual(48);
+
+    const cfg = { inverse: true, separator: " · " };
+    const plain = formatBadge("chrome", "ready", null, "custom", cfg)!;
+    const themed = formatBadge("chrome", "ready", mockTheme, "custom", cfg)!;
+    expect(visibleWidth(stripTags(themed.rendered))).toBe(plain.width);
+
+    const sanitized = sanitizeCustomConfig({
+      prefix: "\u{1F468}".repeat(20),
+      separator: "\u8A9E".repeat(20),
+      brackets: ["‹", "›"],
     });
+    expect(sanitized?.prefix).not.toContain("\uFFFD");
+    expect([...(sanitized?.prefix || "")].length).toBe(16);
+    expect([...(sanitized?.separator || "")].length).toBe(12);
+    expect(Object.keys(BUILTIN_PRESETS)).toEqual(["claude", "stream", "nord", "glow"]);
+  });
+});
 
-    it("should render matrix style with dot-matrix brackets and star glyph", () => {
-      const output = beautifyStatus("chrome", "ready", mockTheme, "matrix");
-      expect(output).toContain("chrome");
-      expect(output).toContain("⦗");
-      expect(output).toContain("✦");
-      expect(output).toContain("ready");
-      expect(output).toContain("⦘");
-    });
+describe("Incremental Priority Folding", () => {
+  it("packs compact idle badges greedily alongside high-priority badges before folding", () => {
+    const badges: Badge[] = [
+      formatBadge("chrome", "ready", null, "claude")!,
+      formatBadge("database", "ready", null, "claude")!,
+      formatBadge("toolflow", "[1/3] building", null, "claude")!,
+    ];
 
-    it("should render glow style", () => {
-      const output = beautifyStatus("test", "active", mockTheme, "glow");
-      expect(output).toContain("[inv]");
-      expect(output).toContain("●");
-    });
+    // All compact = 55 cols; high(29) + chrome(10) + sep(4) + (+1 idle)(9) = 52 <= 53 -> keeps chrome!
+    const greedy = formatFoldedBadges(badges, 53, null);
+    expect(greedy).toContain("toolflow");
+    expect(greedy).toContain("chrome · ●");
+    expect(greedy).toContain("(+1 idle)");
+    expect(greedy).not.toContain("database");
 
-    it("should render claude style (Anthropic warm minimalist dot separator)", () => {
-      const output = beautifyStatus("chrome", "ready", mockTheme, "claude");
-      expect(output).toContain("chrome");
-      expect(output).toContain("·");
-      expect(output).toContain("●");
-      expect(output).toContain("ready");
-    });
+    // width 42 -> only high fits with (+2 idle)
+    const foldedAll = formatFoldedBadges(badges, 42, null);
+    expect(foldedAll).toContain("toolflow");
+    expect(foldedAll).toContain("(+2 idle)");
 
-    it("should render openai style (GPT slate emerald tokens)", () => {
-      const output = beautifyStatus("chrome", "ready", mockTheme, "openai");
-      expect(output).toContain("chrome");
-      expect(output).toContain("⦋");
-      expect(output).toContain("▪");
-      expect(output).toContain("ready");
-      expect(output).toContain("⦌");
-    });
+    // Ultra-narrow: never exceeds budget
+    const ultra = formatFoldedBadges(badges, 12, null);
+    expect(visibleWidth(ultra)).toBeLessThanOrEqual(12);
+  });
+});
 
-    it("should render gemini style (celestial sparkle gradients)", () => {
-      const output = beautifyStatus("chrome", "ready", mockTheme, "gemini");
-      expect(output).toContain("chrome");
-      expect(output).toContain("✧");
-      expect(output).toContain("✦");
-      expect(output).toContain("ready");
-    });
+describe("Pi 1.7.0 Parity Footer & Live Spinner Timer", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
 
-    it("should render linear style (high-density chevron)", () => {
-      const output = beautifyStatus("chrome", "ready", mockTheme, "linear");
-      expect(output).toContain("chrome");
-      expect(output).toContain("❯");
-      expect(output).toContain("●");
-    });
-
-    it("should render tokyo night and nord presets cleanly", () => {
-      const tokyo = beautifyStatus("chrome", "ready", mockTheme, "tokyo");
-      expect(tokyo).toContain("⦗");
-      expect(tokyo).toContain("✦");
-      expect(tokyo).toContain("⦘");
-
-      const nord = beautifyStatus("chrome", "ready", mockTheme, "nord");
-      expect(nord).toContain("‹");
-      expect(nord).toContain("◆");
-      expect(nord).toContain("›");
-    });
-    it("should extract toolflow saved tokens metrics cleanly", () => {
-      const output = beautifyStatus("toolflow", "⌬ ~1.4k saved (2 logs, 1 hit)", mockTheme, "claude");
-      expect(output).toContain("toolflow");
-      expect(output).toContain("⌬");
-      expect(output).toContain("~1.4k saved");
-    });
-
-    it("should keep stage progress when a savings metric is also present", () => {
-      const staged = beautifyStatus(
-        "toolflow",
-        "[2/3] Implementing · ~1.4k saved · 3 hits · 2 guarded",
-        mockTheme,
-        "claude"
-      );
-      expect(staged).toContain("2/3");
-      expect(staged).toContain("~1.4k saved");
-
-      const idle = beautifyStatus("toolflow", "~1.4k saved · 3 hits · 2 guarded", mockTheme, "claude");
-      expect(idle).toContain("~1.4k saved");
-      expect(idle).not.toContain("2/3");
-    });
-
-
-    it("should keep sub-1k savings that Toolflow emits without a unit", () => {
-      // Toolflow's compact badge drops the k suffix below 1000, including "~0 saved".
-      const fresh = beautifyStatus("toolflow", "~0 saved", mockTheme, "claude");
-      expect(fresh).toContain("~0 saved");
-      expect(fresh).toContain("⌬");
-
-      const partial = beautifyStatus("toolflow", "[2/3] Implementing · ~850 saved", mockTheme, "claude");
-      expect(partial).toContain("2/3");
-      expect(partial).toContain("~850 saved");
-    });
-
-    it("should render custom style using configuration object", () => {
-      const customCfg = {
-        separator: " │ ",
-        brackets: ["‹", "›"] as [string, string],
-        glyphs: { success: "◆", error: "▲" }
-      };
-      const output = beautifyStatus("test", "active (2/5)", mockTheme, "custom", customCfg);
-      expect(output).toContain("test");
-      expect(output).toContain("│");
-      expect(output).toContain("‹");
-      expect(output).toContain("◆");
-      expect(output).toContain("2/5");
-      expect(output).toContain("›");
-    });
-
-    it("should beautify chrome: ready with custom tokyo night style", () => {
-      const tokyoNightCfg = {
-        separator: " » ",
-        brackets: ["«", "»"] as [string, string],
-        glyphs: {
-          success: "✦",
-          warning: "◇",
-          error: "✖",
-          accent: "✧"
+  it("matches Pi 1.7 usage accumulation, latest CH%, ~/path shortening, (sub), ?/<win>, and provider", () => {
+    const prevHome = process.env.HOME;
+    process.env.HOME = "/home/jason";
+    try {
+      const ctx: FooterRenderContext = {
+        cwd: "/home/jason/projects/app",
+        model: {
+          id: "claude-sonnet-4",
+          provider: "anthropic",
+          reasoning: true,
+          contextWindow: 200_000,
         },
-        prefix: "✦ ",
-        suffix: ""
-      };
-      const output = beautifyStatus("pi-control-chrome", "chrome: ready", mockTheme, "custom", tokyoNightCfg);
-      expect(output).toContain("chrome");
-      expect(output).toContain("✦");
-      expect(output).toContain("«");
-      expect(output).toContain("»");
-    });
-
-    it("should return raw output when style is off or default", () => {
-      expect(beautifyStatus("test", "active (5)", mockTheme, "off")).toBe("active (5)");
-      expect(beautifyStatus("test", "active (5)", mockTheme, "default")).toBe("active (5)");
-      expect(beautifyStatus("test", "active (5)", mockTheme, "none")).toBe("active (5)");
-      expect(beautifyStatus("test", "active (5)", mockTheme, "raw")).toBe("active (5)");
-    });
-  });
-
-  describe("Visual Cell Width calculations", () => {
-    it("correctly identifies character width of full-width CJK characters and emojis", () => {
-      expect(getStringWidth("")).toBe(0);
-      expect(getStringWidth("hello")).toBe(5);
-      expect(getStringWidth("测试")).toBe(4);
-      expect(getStringWidth("测试hello")).toBe(9);
-      expect(getStringWidth("🚀")).toBe(2);
-      expect(getStringWidth("こんにちは")).toBe(10);
-      expect(getStringWidth("안녕하세요")).toBe(10);
-    });
-
-    it("slices strings to specified visual cell width without cutting characters in half", () => {
-      expect(sliceToVisualWidth("hello", 3)).toBe("hel");
-      expect(sliceToVisualWidth("测试", 3)).toBe("测");
-      expect(sliceToVisualWidth("测试", 4)).toBe("测试");
-      expect(sliceToVisualWidth("🚀💡📌", 4)).toBe("🚀💡");
-      expect(sliceToVisualWidth("🚀a", 2)).toBe("🚀");
-    });
-
-    it("pads strings to target visual width", () => {
-      expect(padToVisualWidth("测试", 10)).toBe("测试      ");
-      expect(padToVisualWidth("hello", 10)).toBe("hello     ");
-    });
-
-    it("fully aligns CJK name layouts to exactly 10 columns visually", () => {
-      const output1 = beautifyStatus("测试", "active", mockTheme, "minimal") || "";
-      const output2 = beautifyStatus("hello", "active", mockTheme, "minimal") || "";
-
-      const clean1 = output1.replace(/\[\/?\w+\]/g, "");
-      const clean2 = output2.replace(/\[\/?\w+\]/g, "");
-
-      const namePart1 = clean1.split(" ❯ ")[0];
-      const namePart2 = clean2.split(" ❯ ")[0];
-
-      expect(getStringWidth(namePart1)).toBe(10);
-      expect(getStringWidth(namePart2)).toBe(10);
-    });
-  });
-
-  describe("Full-Footer Beautification (renderBeautifiedFooter)", () => {
-    it("renders both top status line and active extension badges", () => {
-      const mockFooterData = {
-        getGitBranch: () => "main",
-        getExtensionStatuses: () => new Map([["pi-control-chrome", "chrome: ready"]])
-      };
-      const mockCtx = {
-        cwd: "D:/Workspace/test",
-        model: { id: "gemini-3.8-flash-high" },
+        thinkingLevel: "high",
+        routedModel: { model: { id: "claude-haiku" }, thinkingLevel: "low" },
         sessionManager: {
-          getBranch: () => [
+          getCwd: () => "/home/jason/projects/app",
+          getSessionName: () => "auth-refactor",
+          getEntries: () => [
             {
               type: "message",
-              message: { role: "assistant", usage: { input: 12000, output: 2200 } }
-            }
-          ]
-        }
-      };
-
-      const lines = renderBeautifiedFooter(80, null, mockTheme, mockFooterData, mockCtx, "minimal");
-      expect(lines.length).toBe(2);
-      expect(lines[0]).toContain("test (main)");
-      expect(lines[0]).toContain("gemini-3.8-flash-high");
-      expect(lines[1]).toContain("chrome");
-      expect(lines[1]).toContain("●");
-    });
-
-    it("renders custom Tokyo Night layout in full-footer mode", () => {
-      const mockFooterData = {
-        getGitBranch: () => "feature",
-        getExtensionStatuses: () => new Map([["pi-control-chrome", "chrome: ready"]])
-      };
-      const mockCtx = {
-        cwd: "D:/Workspace/test",
-        model: { id: "claude-3.5" },
-        sessionManager: { getBranch: () => [] }
-      };
-      const tokyoCfg = {
-        separator: " » ",
-        brackets: ["«", "»"] as [string, string],
-        glyphs: { success: "✦" },
-        prefix: "✦ "
-      };
-
-      const lines = renderBeautifiedFooter(80, null, mockTheme, mockFooterData, mockCtx, "custom", tokyoCfg);
-      expect(lines[0]).toContain("test (feature)");
-      expect(lines[0]).toContain("claude-3.5");
-      const cleanLine2 = lines[1].replace(/\[\/?\w+\]/g, "");
-      expect(cleanLine2).toContain("✦ chrome");
-      expect(cleanLine2).toContain("«✦ ready»");
-    });
-
-    it("computes cumulative cache hit rate across multiple turns in footer", () => {
-      const mockFooterData = {
-        getGitBranch: () => "main",
-        getExtensionStatuses: () => new Map()
-      };
-      // Turn 1: 100 input, 50 cacheRead, 50 cacheWrite -> prompt = 200, hitRate = 25%
-      // Turn 2: 100 input, 150 cacheRead, 50 cacheWrite -> prompt = 300, hitRate = 50%
-      // Cumulative: 200 input, 200 cacheRead, 100 cacheWrite -> prompt = 500, hitRate = 40.0%
-      const mockCtx = {
-        cwd: "D:/Workspace/test",
-        model: { id: "claude-3.5-sonnet" },
-        sessionManager: {
-          getBranch: () => [
-            {
-              type: "message",
-              message: { role: "assistant", usage: { input: 100, cacheRead: 50, cacheWrite: 50 } }
+              message: {
+                role: "assistant",
+                usage: { input: 1000, output: 200, cacheRead: 1000, cacheWrite: 500, cost: { total: 0.012 } },
+              },
             },
             {
               type: "message",
-              message: { role: "assistant", usage: { input: 100, cacheRead: 150, cacheWrite: 50 } }
-            }
-          ]
-        }
-      };
-
-      const lines = renderBeautifiedFooter(120, null, mockTheme, mockFooterData, mockCtx, "minimal");
-      expect(lines[0]).toContain("CH40.0%");
-    });
-
-    it("computes cumulative cache hit rate for type === 'usage' entries", () => {
-      const mockFooterData = {
-        getGitBranch: () => "main",
-        getExtensionStatuses: () => new Map()
-      };
-      const mockCtx = {
-        cwd: "D:/Workspace/test",
-        model: { id: "claude-3.5-sonnet" },
-        sessionManager: {
-          getBranch: () => [
+              message: {
+                role: "toolResult",
+                usage: { input: 100, output: 50, cacheRead: 0, cacheWrite: 0, cost: { total: 0.002 } },
+              },
+            },
             {
-              type: "usage",
-              usage: { input: 200, cacheRead: 800, cacheWrite: 0 }
-            }
-          ]
-        }
-      };
-
-      const lines = renderBeautifiedFooter(120, null, mockTheme, mockFooterData, mockCtx, "minimal");
-      // 800 / (200 + 800) * 100 = 80.0%
-      expect(lines[0]).toContain("CH80.0%");
-    });
-
-    it("clamps Line 1 within terminal width on narrow terminals (width = 40)", () => {
-      const mockFooterData = {
-        getGitBranch: () => "feature/long-branch-name-overflow",
-        getExtensionStatuses: () => new Map()
-      };
-      const mockCtx = {
-        cwd: "D:/Workspace/very-long-project-folder-name",
-        model: { id: "claude-3-5-sonnet-20241022" },
-        sessionManager: {
-          getBranch: () => [
-            {
-              type: "message",
-              message: { role: "assistant", usage: { input: 12000, output: 2200, cacheRead: 5000 } }
-            }
-          ]
-        }
-      };
-
-      const lines = renderBeautifiedFooter(40, null, mockTheme, mockFooterData, mockCtx, "minimal");
-      expect(lines.length).toBeGreaterThanOrEqual(1);
-      const plainLine1 = lines[0].replace(/\[\/?\w+\]/g, "");
-      expect(getStringWidth(plainLine1)).toBeLessThanOrEqual(40);
-    });
-
-    it("clamps Line 1 within terminal width on extreme narrow terminals (width = 20)", () => {
-      const mockFooterData = {
-        getGitBranch: () => "master",
-        getExtensionStatuses: () => new Map()
-      };
-      const mockCtx = {
-        cwd: "D:/Workspace/test",
-        model: { id: "gemini-3.8-flash" },
-        sessionManager: { getBranch: () => [] }
-      };
-
-      const lines = renderBeautifiedFooter(20, null, mockTheme, mockFooterData, mockCtx, "minimal");
-      const plainLine1 = lines[0].replace(/\[\/?\w+\]/g, "");
-      expect(getStringWidth(plainLine1)).toBeLessThanOrEqual(20);
-    });
-  });
-
-  describe("Ecosystem Status Badges Parsing & Metric Preservation", () => {
-    it("preserves anchor metric 2 intact without bypassing beautifyStatus", () => {
-      const output = beautifyStatus("anchor", "⌖ 2", mockTheme, "stream") || "";
-      expect(output).toContain("anchor");
-      expect(output).toContain("⌖");
-      expect(output).toContain("(2)");
-      expect(output).not.toBe("⌖ 2");
-    });
-
-    it("preserves toolflow compact delta -1.4k intact without corrupting into 1", () => {
-      const output = beautifyStatus("toolflow", "⌬ -1.4k", mockTheme, "stream") || "";
-      expect(output).toContain("toolflow");
-      expect(output).toContain("⌬");
-      expect(output).toContain("(-1.4k)");
-      expect(output).not.toContain("(1)");
-    });
-
-    it("preserves toolflow signed delta -250 intact", () => {
-      const output = beautifyStatus("toolflow", "⌬ -250", mockTheme, "stream") || "";
-      expect(output).toContain("toolflow");
-      expect(output).toContain("(-250)");
-    });
-
-    it("preserves toolflow compound fraction and delta metric", () => {
-      const output = beautifyStatus("toolflow", "⌬ [1/3 · Setup] · ⌬ -1.4k", mockTheme, "stream") || "";
-      expect(output).toContain("toolflow");
-      expect(output).toContain("1/3");
-      expect(output).toContain("-1.4k");
-    });
-
-    it("preserves lingual language pair intact without corruption", () => {
-      const output = beautifyStatus("lingual", "zh ⇄ en · Companion", mockTheme, "stream") || "";
-      expect(output).toContain("lingual");
-      expect(output).toContain("⇄");
-      expect(output).toContain("zh ⇄ en · Companion");
-    });
-
-    it("handles active lingual polishing status with micro-spinner", () => {
-      const output = beautifyStatus("lingual", "⇄ [lingual] polishing...", mockTheme, "stream") || "";
-      expect(output).toContain("lingual");
-      const clean = output.replace(/\[\/?\w+\]/g, "");
-      expect(/lingual ❯ [◐◓◑◒]/.test(clean)).toBe(true);
-    });
-  });
-
-  describe("Adaptive Badge Folding & Symbology", () => {
-    it("assigns ⌖ symbol to anchor and ⌬ symbol to toolflow across stream, powerline, and matrix presets", () => {
-      for (const preset of ["stream", "powerline", "matrix", "glass"]) {
-        const anchorOut = beautifyStatus("anchor", "ready", mockTheme, preset) || "";
-        const toolflowOut = beautifyStatus("toolflow", "ready", mockTheme, preset) || "";
-        const lingualOut = beautifyStatus("lingual", "ready", mockTheme, preset) || "";
-        expect(anchorOut).toContain("⌖");
-        expect(toolflowOut).toContain("⌬");
-        expect(lingualOut).toContain("⇄");
-      }
-    });
-
-    it("folds idle badges into (+N idle) on narrow terminal widths", () => {
-      const rawBadges = [
-        { key: "chrome", val: "ready", rendered: "chrome ❯ ● ready", isHighPriority: false },
-        { key: "plan", val: "ready", rendered: "plan ❯ ● ready", isHighPriority: false },
-        { key: "toolflow", val: "running", rendered: "toolflow ❯ ◐ 1/3", isHighPriority: true },
-        { key: "subagent", val: "ready", rendered: "subagent ❯ ● ready", isHighPriority: false },
-      ];
-
-      // On wide terminal: renders all
-      const wide = formatFoldedBadges(rawBadges, 200, mockTheme);
-      expect(wide).toContain("chrome");
-      expect(wide).toContain("plan");
-      expect(wide).toContain("subagent");
-      expect(wide).not.toContain("idle");
-
-      // On narrow terminal (e.g. 50 chars max): keeps running toolflow and folds idle badges!
-      const narrow = formatFoldedBadges(rawBadges, 50, mockTheme);
-      expect(narrow).toContain("toolflow");
-      expect(narrow).toContain("(+3 idle)");
-    });
-  });
-
-  describe("3-Tier Badge Compaction (Tier 1 Full ➔ Tier 2 Compact Idle ➔ Tier 3 Folded)", () => {
-    it("beautifyStatus strips ready while keeping chrome and ‹◆›, whereas toolflow preserves -1.4k in compact mode", () => {
-      const chromeCompact =
-        beautifyStatus("chrome", "ready", mockTheme, "nord", undefined, { compact: true }) || "";
-      expect(chromeCompact).toContain("chrome");
-      expect(chromeCompact).toContain("‹");
-      expect(chromeCompact).toContain("◆");
-      expect(chromeCompact).toContain("›");
-      expect(chromeCompact).not.toContain("ready");
-
-      const toolflowCompact =
-        beautifyStatus("toolflow", "⌬ -1.4k", mockTheme, "nord", undefined, { compact: true }) || "";
-      expect(toolflowCompact).toContain("toolflow");
-      expect(toolflowCompact).toContain("-1.4k");
-    });
-
-    it("strips generic idle words in compact mode while preserving natural width and metrics", () => {
-      // Skips 10-column padding in minimal preset when compact: true
-      const minimalCompact =
-        beautifyStatus("chrome", "ready", mockTheme, "minimal", undefined, { compact: true }) || "";
-      const cleanMin = minimalCompact.replace(/\[\/?\w+\]/g, "");
-      expect(cleanMin.startsWith("chrome ❯")).toBe(true);
-
-      for (const word of ["ready", "idle", "ok", "online", "active", "connected", "listening"]) {
-        const out = beautifyStatus("chrome", word, mockTheme, "stream", undefined, { compact: true }) || "";
-        expect(out).toContain("chrome");
-        expect(out).toContain("●");
-        expect(out).not.toContain(word);
-      }
-
-      // Meaningful metrics are preserved
-      expect(beautifyStatus("anchor", "⌖ 2", mockTheme, "stream", undefined, { compact: true })).toContain("(2)");
-      expect(
-        beautifyStatus("toolflow", "⌬ [1/3 · Setup] · ⌬ -1.4k", mockTheme, "stream", undefined, { compact: true })
-      ).toContain("1/3");
-      expect(
-        beautifyStatus("lingual", "zh ⇄ en · Companion", mockTheme, "stream", undefined, { compact: true })
-      ).toContain("zh ⇄ en · Companion");
-    });
-
-    it("formatFoldedBadges Tier 2 keeps all badges visible in compact form at intermediate terminal widths before falling back to Tier 3 (+N idle)", () => {
-      const badges: Badge[] = [
-        {
-          key: "chrome",
-          val: "ready",
-          rendered: "chrome ❯ ● ready",
-          width: 16,
-          compactRendered: "chrome ❯ ●",
-          compactWidth: 10,
-          isHighPriority: false,
+              type: "compaction",
+              usage: { input: 300, output: 100, cacheRead: 200, cacheWrite: 0, cost: { total: 0.001 } },
+            },
+          ],
         },
-        {
-          key: "plan",
-          val: "ready",
-          rendered: "plan ❯ ● ready",
-          width: 14,
-          compactRendered: "plan ❯ ●",
-          compactWidth: 8,
-          isHighPriority: false,
-        },
-        {
-          key: "toolflow",
-          val: "running",
-          rendered: "toolflow ❯ ◐ 1/3",
-          width: 16,
-          compactRendered: "toolflow ❯ ◐ 1/3",
-          compactWidth: 16,
-          isHighPriority: true,
-        },
-      ];
-
-      // Tier 1 (Full): width 55 >= 50 -> All 3 full badges visible
-      const tier1 = formatFoldedBadges(badges, 55, mockTheme);
-      expect(tier1).toContain("chrome ❯ ● ready");
-      expect(tier1).toContain("plan ❯ ● ready");
-      expect(tier1).toContain("toolflow ❯ ◐ 1/3");
-      expect(tier1).not.toContain("idle");
-
-      // Tier 2 (Compact): intermediate width 42 (compact joined = 38 <= 42 < 50 full)
-      const tier2 = formatFoldedBadges(badges, 42, mockTheme);
-      expect(tier2).toContain("chrome ❯ ●");
-      expect(tier2).toContain("plan ❯ ●");
-      expect(tier2).toContain("toolflow ❯ ◐ 1/3");
-      expect(tier2).not.toContain("ready");
-      expect(tier2).not.toContain("idle");
-
-      // Tier 3 (Folded): width 30 < 38 -> falls back to priority folding
-      const tier3 = formatFoldedBadges(badges, 30, mockTheme);
-      expect(tier3).toContain("toolflow ❯ ◐ 1/3");
-      expect(tier3).toContain("(+2 idle)");
-      expect(tier3).not.toContain("chrome");
-    });
-
-    it("renderBeautifiedFooter uses Tier 2 compaction on medium-width terminals so idle plugins stay visible as compact glyph badges", () => {
-      const mockFooterData = {
-        getGitBranch: () => "main",
-        getExtensionStatuses: () =>
-          new Map([
-            ["pi-control-chrome", "ready"],
-            ["plan", "ready"],
-            ["toolflow", "running 1/3"],
-          ]),
-      };
-      const mockCtx = {
-        cwd: "D:/Workspace/test",
-        model: { id: "gemini-3.8-flash" },
-        sessionManager: { getBranch: () => [] },
+        getContextUsage: () => ({ tokens: null, contextWindow: 200_000, percent: null }),
+        modelRegistry: { isUsingSubscription: () => true },
       };
 
-      // 1. Wide terminal (width = 80): Tier 1 Full (all visible, includes "ready")
-      const wideLines = renderBeautifiedFooter(80, null, mockTheme, mockFooterData, mockCtx, "stream");
-      const cleanWide = wideLines[1].replace(/\[\/?\w+\]/g, "");
-      expect(cleanWide).toContain("chrome");
-      expect(cleanWide).toContain("plan");
-      expect(cleanWide).toContain("toolflow");
-      expect(cleanWide).toContain("ready");
-      expect(cleanWide).not.toContain("idle");
-
-      // 2. Medium terminal (width = 50): Tier 2 Compact (all visible as compact glyph badges without folding into idle)
-      const medLines = renderBeautifiedFooter(50, null, mockTheme, mockFooterData, mockCtx, "stream");
-      const cleanMed = medLines[1].replace(/\[\/?\w+\]/g, "");
-      expect(cleanMed).toContain("chrome");
-      expect(cleanMed).toContain("plan");
-      expect(cleanMed).toContain("toolflow");
-      expect(cleanMed).not.toContain("ready");
-      expect(cleanMed).not.toContain("idle");
-
-      // 3. Narrow terminal (width = 33): Tier 3 Folded (compact badges exceed budget, folds idle into (+2 idle))
-      const narrowLines = renderBeautifiedFooter(33, null, mockTheme, mockFooterData, mockCtx, "stream");
-      const cleanNarrow = narrowLines[1].replace(/\[\/?\w+\]/g, "");
-      expect(cleanNarrow).toContain("toolflow");
-      expect(cleanNarrow).toContain("(+2 idle)");
-    });
-
-    it("beautifies ToolFlow v5.0.0 token-savings and pi-lingual direct/spec-ok status badges with ecosystem glyphs", () => {
-      const res = beautifyStatus(
-        "toolflow",
-        "ToolFlow Saved: ~1.2k tokens (3 dehydrated, 2 cache hits)",
-        mockTheme,
-        "claude"
-      );
-      expect(res).toBeDefined();
-      expect(res).toContain("⌬");
-      expect(res).toContain("1.2k");
-
-      const directRes = beautifyStatus("lingual", "[en · direct]", mockTheme, "tokyo");
-      expect(directRes).toContain("⦗");
-      expect(directRes).toContain("⇄");
-      expect(directRes).toContain("en · direct");
-    });
-  });
-  describe("Width budgets and render hardening", () => {
-    it("never returns a slice wider than the budget it was given", () => {
-      expect(getStringWidth(sliceToVisualWidth("\u2764\uFE0F", 1))).toBeLessThanOrEqual(1);
-      expect(getStringWidth(sliceToVisualWidth("a1\uFE0F\u20E3", 2))).toBeLessThanOrEqual(2);
-      expect(getStringWidth(sliceToVisualWidth("\u{1F468}\u200D\u{1F469}\u200D\u{1F467}", 2))).toBeLessThanOrEqual(2);
-    });
-
-    it("measures the overflow guard in cells, not UTF-16 units", () => {
-      const wide = "\u8A9E".repeat(40); // 40 UTF-16 units, 80 terminal cells
-      const out = beautifyStatus("myplugin", wide, mockTheme, "claude") || "";
-      expect(getStringWidth(out)).toBeLessThanOrEqual(32);
-    });
-
-    it("renders through a malformed custom config instead of dropping the detail", () => {
-      const numericSep = beautifyStatus("toolflow", "\u232C ~1.4k saved", mockTheme, "custom", {
-        separator: 12 as unknown as string,
-      });
-      expect(numericSep).toContain("~1.4k saved");
-
-      const unclosedBracket = beautifyStatus("anchor", "\u2316 2", mockTheme, "custom", {
-        brackets: ["\u2039"] as unknown as [string, string],
-      });
-      expect(unclosedBracket).not.toContain("\u2039");
-    });
-
-    it("honors a custom separator on inverse pills", () => {
-      const out = beautifyStatus("anchor", "\u2316 2", mockTheme, "custom", {
-        inverse: true,
-        separator: " \u2502 ",
-      });
-      expect(out).toContain("\u2502");
-    });
-
-    it("clamps custom strings by code point without splitting surrogate pairs", () => {
-      const cfg = sanitizeCustomConfig({
-        prefix: "\u{1F468}".repeat(20),
-        separator: "\u8A9E".repeat(20),
-      });
-      expect(cfg?.prefix).not.toContain("\uFFFD");
-      expect([...(cfg?.prefix || "")].length).toBe(16);
-      expect([...(cfg?.separator || "")].length).toBe(12);
-    });
-
-    it("keeps line 1 within five columns", () => {
-      const mockFooterData = {
-        getGitBranch: () => "main",
-        getExtensionStatuses: () => new Map<string, string>(),
+      const footerData = {
+        getGitBranch: () => "feat/rewrite",
+        getExtensionStatuses: () => new Map([["anchor", "⌖ 2"]]),
+        getAvailableProviderCount: () => 2,
       };
-      const mockCtx = {
-        cwd: "D:/Workspace/test",
-        model: { id: "claude-3.5-sonnet" },
-        sessionManager: { getBranch: () => [] },
-      };
-      const lines = renderBeautifiedFooter(5, null, mockTheme, mockFooterData, mockCtx, "minimal");
-      for (const line of lines) {
-        expect(getStringWidth(line.replace(/\[\/?\w+\]/g, ""))).toBeLessThanOrEqual(5);
-      }
-    });
 
-    it("keeps an in-progress toolflow stage out of the idle fold", () => {
-      const mockFooterData = {
-        getGitBranch: () => "main",
-        getExtensionStatuses: () =>
-          new Map<string, string>([
-            ["toolflow", "[1/3] Implementing \u00B7 ~850 saved"],
-            ["pi-control-chrome", "chrome: ready"],
-          ]),
-      };
-      const mockCtx = {
-        cwd: "D:/Workspace/test",
-        model: { id: "claude-3.5-sonnet" },
-        sessionManager: { getBranch: () => [{ type: "message", message: { role: "assistant", usage: { input: 100 } } }] },
-      };
-      const joined = renderBeautifiedFooter(33, null, mockTheme, mockFooterData, mockCtx, "minimal")
-        .join("\n")
-        .replace(/\[\/?\w+\]/g, "");
-      // The stage badge must survive compaction; Chrome's idle badge is the one folded away.
-      expect(joined).toContain("1/3");
-      expect(joined).not.toContain("chrome");
-    });
+      const lines = renderBeautifiedFooter(160, null, mockTheme, footerData, ctx, "claude");
+      const clean1 = stripTags(lines[0]);
+      const clean2 = stripTags(lines[1]);
+
+      expect(clean1).toContain(formatCwdForFooter("/home/jason/projects/app", "/home/jason"));
+      expect(clean1).toContain("(feat/rewrite)");
+      expect(clean1).toContain("auth-refactor");
+      expect(clean1).toContain("↑1.4k");
+      expect(clean1).toContain("↓350");
+      expect(clean1).toContain("R1.2k");
+      expect(clean1).toContain("W500");
+      // Latest assistant turn CH% = 1000 / (1000 + 1000 + 500) = 40.0%
+      expect(clean1).toContain("CH40.0%");
+      expect(clean1).toContain("$0.015 (sub)");
+      expect(clean1).toContain("?/200k");
+      expect(clean1).toContain("(anthropic)");
+      expect(clean1).toContain("claude-sonnet-4 • high → claude-haiku • low");
+      expect(clean2).toBe("anchor · ⌖ (2)");
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+    }
   });
 
+  it("drops raw token counters before cost/context% on medium-narrow Line 1", () => {
+    const ctx: FooterRenderContext = {
+      cwd: "/repo",
+      model: { id: "gpt-4o", contextWindow: 128_000, reasoning: false },
+      sessionManager: {
+        getEntries: () => [
+          {
+            type: "message",
+            message: {
+              role: "assistant",
+              usage: { input: 5000, output: 1200, cacheRead: 3000, cacheWrite: 400, cost: { total: 0.05 } },
+            },
+          },
+        ],
+      },
+      getContextUsage: () => ({ tokens: 32_000, contextWindow: 128_000, percent: 25 }),
+    };
+    const footerData = { getGitBranch: () => "main", getExtensionStatuses: () => new Map() };
+
+    const narrowLines = renderBeautifiedFooter(56, null, mockTheme, footerData, ctx, "claude");
+    const clean1 = stripTags(narrowLines[0]);
+    expect(clean1).toContain("$0.050");
+    expect(clean1).toContain("25.0%/128k");
+    expect(clean1).not.toContain("↑5.0k");
+    expect(visibleWidth(clean1)).toBeLessThanOrEqual(56);
+
+    const tinyLines = renderBeautifiedFooter(8, null, mockTheme, footerData, ctx, "claude");
+    expect(visibleWidth(stripTags(tinyLines[0]))).toBeLessThanOrEqual(8);
+  });
+
+  it("drives a real 300ms interval spinner only while a badge is running and cleans up on dispose", async () => {
+    const { applyConfig, loadConfig } = await import("./lib/config");
+    applyConfig(loadConfig(), { style: "claude", fullFooter: true });
+
+    const requestRender = vi.fn();
+    let branchCallback: (() => void) | undefined;
+    const statuses = new Map([["subagent", "working"]]);
+    const ctx = {
+      cwd: "/tmp/app",
+      model: { id: "claude" },
+      sessionManager: { getEntries: () => [] },
+      getContextUsage: () => undefined,
+    } as never;
+    const footerData = {
+      getGitBranch: () => "main",
+      getExtensionStatuses: () => statuses,
+      getAvailableProviderCount: () => 1,
+      onBranchChange: (cb: () => void) => {
+        branchCallback = cb;
+        return () => {
+          branchCallback = undefined;
+        };
+      },
+    };
+
+    const component = createFooterFactory(ctx)({ requestRender } as never, mockTheme as never, footerData);
+    component.render(80);
+    vi.advanceTimersByTime(650);
+    expect(requestRender).toHaveBeenCalledTimes(2);
+
+    // Turning badge idle stops spinner interval automatically.
+    statuses.set("subagent", "ready");
+    component.render(80);
+    vi.advanceTimersByTime(650);
+    expect(requestRender).toHaveBeenCalledTimes(2);
+
+    // Branch change listener works and dispose cleans everything up.
+    branchCallback?.();
+    expect(requestRender).toHaveBeenCalledTimes(3);
+    component.dispose();
+    expect(branchCallback).toBeUndefined();
+  });
 });

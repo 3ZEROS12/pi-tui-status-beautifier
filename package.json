@@ -1,7 +1,7 @@
 {
   "name": "pi-tui-status-beautifier",
   "version": "1.9.2",
-  "description": "Clean up your Pi terminal status bar — formats extension badges with crisp presets (Claude, OpenAI, Gemini, Linear, Tokyo, Nord, Stream, Minimal, Glow), folds idle items on narrow screens, and adds live spinners.",
+  "description": "Clean up your Pi terminal status bar — non-destructive extension badge formatting (Claude, Stream, Nord, Glow), incremental narrow-pane folding, live spinners, and opt-in Pi 1.7 footer.",
   "main": "extensions/tui-status-beautifier.ts",
   "keywords": [
     "pi-package",
@@ -28,7 +28,6 @@
     "extensions/lib",
     "assets",
     "README.md",
-    "README_ja.md",
     "README_zh.md",
     "CHANGELOG.md",
     "LICENSE"
@@ -42,7 +41,8 @@
     "url": "https://github.com/3ZEROS12/pi-tui-status-beautifier/issues"
   },
   "peerDependencies": {
-    "@earendil-works/pi-coding-agent": "*"
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
   },
   "author": "Jason",
   "license": "MIT",
@@ -54,6 +54,8 @@
     "check": "npm run typecheck && npm run lint && npm run test"
   },
   "devDependencies": {
+    "@earendil-works/pi-coding-agent": "^1.7.0",
+    "@earendil-works/pi-tui": "^1.7.0",
     "@types/node": "^20.11.0",
     "@typescript-eslint/eslint-plugin": "^6.21.0",
     "@typescript-eslint/parser": "^6.21.0",

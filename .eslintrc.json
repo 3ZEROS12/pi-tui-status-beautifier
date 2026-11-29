@@ -18,8 +18,6 @@
   },
   "rules": {
     "@typescript-eslint/no-unused-vars": ["error", { "argsIgnorePattern": "^_" }],
-    "@typescript-eslint/no-explicit-any": "off",
-    "no-control-regex": "off",
-    "no-misleading-character-class": "off"
+    "@typescript-eslint/no-explicit-any": "warn"
   }
 }
