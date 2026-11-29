@@ -3,7 +3,7 @@
 统一规范 Pi 扩展状态栏徽章格式，并提供可选的 Pi 1.7 双行统计页脚与窄屏分级折叠。
 
 [![npm version](https://img.shields.io/npm/v/pi-tui-status-beautifier?color=blue)](https://www.npmjs.com/package/pi-tui-status-beautifier)
-[![Tests](https://img.shields.io/badge/Tests-23%2F23%20Pass-brightgreen)](extensions/)
+[![Tests](https://img.shields.io/badge/Tests-24%2F24%20Pass-brightgreen)](extensions/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 [English](./README.md) | **简体中文**
@@ -66,7 +66,7 @@ pi install npm:pi-tui-status-beautifier
 - **生态图标兼容**：保留 `⌖`（`pi-anchor`）、`⌬`（`toolflow`）与 `⇄`（`pi-lingual`）。
 
 ```bash
-npm run check   # 运行 tsc --noEmit + eslint + 23 项 Vitest 测试
+npm run check   # 运行 tsc --noEmit + eslint + 24 项 Vitest 测试
 ```
 
 MIT © [Jason](https://github.com/3ZEROS12)

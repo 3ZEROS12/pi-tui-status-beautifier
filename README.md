@@ -3,7 +3,7 @@
 Formats Pi extension status badges consistently, with an opt-in Pi 1.7 telemetry footer and priority badge folding on narrow panes.
 
 [![npm version](https://img.shields.io/npm/v/pi-tui-status-beautifier?color=blue)](https://www.npmjs.com/package/pi-tui-status-beautifier)
-[![Tests](https://img.shields.io/badge/Tests-23%2F23%20Pass-brightgreen)](extensions/)
+[![Tests](https://img.shields.io/badge/Tests-24%2F24%20Pass-brightgreen)](extensions/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 **English** | [简体中文](./README_zh.md)
@@ -66,7 +66,7 @@ Settings live under `"beautifier"` in `~/.pi/agent/settings.json` (or `./.pi/set
 - **Ecosystem**: preserves `⌖` (`pi-anchor`), `⌬` (`toolflow`), and `⇄` (`pi-lingual`).
 
 ```bash
-npm run check   # tsc --noEmit + eslint + 23 Vitest tests
+npm run check   # tsc --noEmit + eslint + 24 Vitest tests
 ```
 
 MIT © [Jason](https://github.com/3ZEROS12)

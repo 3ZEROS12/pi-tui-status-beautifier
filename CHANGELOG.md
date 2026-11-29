@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.10.1] - 2026-11-30
+
+### Added
+- `/beautify info` (and `show`) to inspect current style, footer scope, and target `settings.json` path without mutating config.
+- `/beautify ?` help alias and `createBeautifyAutocompleteProvider` via `ctx.ui.addAutocompleteProvider()` so `Tab` completes `/beautify` arguments cleanly in Pi 1.7.
+
 ## [1.10.0] - 2026-11-29
 
 ### Changed
