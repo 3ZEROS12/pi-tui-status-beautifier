@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.10.2] - 2026-12-02
+
+### Changed
+- Expanded `package.json` discovery keywords (`pi`, `pi-coding-agent`, `status`, `badges`, `themes`) for `pi.dev/packages` search and category filters.
+
 ## [1.10.1] - 2026-11-30
 
 ### Added
