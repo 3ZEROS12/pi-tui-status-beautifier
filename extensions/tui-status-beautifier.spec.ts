@@ -169,7 +169,7 @@ describe("Incremental Priority Folding", () => {
   });
 });
 
-describe("Pi 1.7.0 Parity Footer & Live Spinner Timer", () => {
+describe("Pi 1.7–1.10 Telemetry Footer & Live Spinner Timer", () => {
   beforeEach(() => {
     vi.useFakeTimers();
   });
@@ -177,7 +177,7 @@ describe("Pi 1.7.0 Parity Footer & Live Spinner Timer", () => {
     vi.useRealTimers();
   });
 
-  it("matches Pi 1.7 usage accumulation, latest CH%, ~/path shortening, (sub), ?/<win>, and provider", () => {
+  it("matches Pi 1.7–1.10 usage accumulation, latest CH%, ~/path shortening, (sub), ?/<win>, and provider", () => {
     const prevHome = process.env.HOME;
     process.env.HOME = "/home/jason";
     try {

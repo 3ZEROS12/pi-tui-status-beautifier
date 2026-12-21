@@ -1,6 +1,6 @@
 # pi-tui-status-beautifier
 
-Formats Pi extension status badges consistently, with an opt-in Pi 1.7 telemetry footer and priority badge folding on narrow panes.
+Formats Pi extension status badges consistently, with an opt-in Pi 1.10+ telemetry footer and priority badge folding on narrow panes.
 
 [![npm version](https://img.shields.io/npm/v/pi-tui-status-beautifier?color=blue)](https://www.npmjs.com/package/pi-tui-status-beautifier)
 [![Tests](https://img.shields.io/badge/Tests-24%2F24%20Pass-brightgreen)](extensions/)
@@ -13,7 +13,7 @@ Formats Pi extension status badges consistently, with an opt-in Pi 1.7 telemetry
 Pi extensions write status text in different conventions — package prefixes, ANSI wrappers, brackets, and emojis — that wrap unevenly inside split terminal panes. `pi-tui-status-beautifier` normalizes extension names (`pi-anchor` → `anchor`, `pi-control-chrome` → `chrome`) without truncating away meaningful status words like `"error: port 3000 in use"` or `"tsserver ready"`.
 
 - **Non-invasive default (`status-only`)**: keeps Pi's native footer untouched and only styles extension status items unless you explicitly enable the two-line footer.
-- **Opt-in 2-line footer (`footer: on`)**: replaces `setFooter` with Pi 1.7 parity metrics (`~/path`, `sessionName`, `↑↓RW`, latest-turn `CH%`, `$cost`, `(sub)`, `?/<win>`, multi-provider prefix) on Line 1, plus greedy priority badge folding and a live 300ms spinner interval on Line 2.
+- **Opt-in 2-line footer (`footer: on`)**: replaces `setFooter` with Pi 1.7–1.10 telemetry metrics (`~/path`, `sessionName`, `↑↓RW`, latest-turn `CH%`, `$cost`, `(sub)`, `?/<win>`, multi-provider prefix) on Line 1, plus greedy priority badge folding and a live 300ms spinner interval on Line 2.
 
 ## Visual Demo
 

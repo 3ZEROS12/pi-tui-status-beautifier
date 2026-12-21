@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.10.3] - 2026-12-21
+
+### Changed
+- **Pi 1.10 telemetry footer parity**: subscription detection now falls back to `isUsingOAuth` plus provider OAuth `isSubscription` metadata (including `kimi-coding`); `pi-virtual` routed models are derived from the latest successful physical assistant response; thinking level renders only for reasoning models and shows `thinking off` when unset; usage accumulates assistant, `toolResult`, `branch_summary`, and `compaction` entries; context percent `null` renders `?` with warning/error thresholds at `>70` / `>90`.
+
 ## [1.10.2] - 2026-12-02
 
 ### Changed

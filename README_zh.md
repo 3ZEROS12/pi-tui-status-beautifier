@@ -1,6 +1,6 @@
 # pi-tui-status-beautifier
 
-统一规范 Pi 扩展状态栏徽章格式，并提供可选的 Pi 1.7 双行统计页脚与窄屏分级折叠。
+统一规范 Pi 扩展状态栏徽章格式，并提供可选的 Pi 1.10+ 双行统计页脚与窄屏分级折叠。
 
 [![npm version](https://img.shields.io/npm/v/pi-tui-status-beautifier?color=blue)](https://www.npmjs.com/package/pi-tui-status-beautifier)
 [![Tests](https://img.shields.io/badge/Tests-24%2F24%20Pass-brightgreen)](extensions/)
@@ -13,7 +13,7 @@
 不同 Pi 扩展输出的状态文本五花八门（长包名前缀、括号、ANSI 转义或颜文字），在分屏终端下很容易撑爆换行。`pi-tui-status-beautifier` 会规范化扩展名（如 `pi-anchor` → `anchor`、`pi-control-chrome` → `chrome`），同时完整保留有意义的提示文本（例如 `"error: port 3000 in use"` 或 `"tsserver ready"`）。
 
 - **默认不接管原生页脚（`status-only`）**：只美化扩展状态徽章，不侵入 Pi 原生底部栏。
-- **按需启用双行增强页脚（`/beautify footer`）**：完整对齐 Pi 1.7 原生统计（`~/...` 路径缩写、会话名、`↑↓RW`、最新一轮 `CH%`、费用与 `(sub)`、上下文占比与多提供商标识），第二行支持窄屏贪心折叠并在任务运行时以 300ms 定时器驱动真实旋转动画。
+- **按需启用双行增强页脚（`/beautify footer`）**：完整对齐 Pi 1.7–1.10 统计（`~/...` 路径缩写、会话名、`↑↓RW`、最新一轮 `CH%`、费用与 `(sub)`、上下文占比与多提供商标识），第二行支持窄屏贪心折叠并在任务运行时以 300ms 定时器驱动真实旋转动画。
 
 ## 效果示例
 
